@@ -71,8 +71,8 @@ bash scripts/release.sh
 The script regenerates the learning content, runs `tsc --noEmit` and `lint` as mandatory gates, assembles the package strictly from an allowlist (the Python repo from `git archive HEAD` — no `.git` and no caches; no `.env`, dev database, `node_modules`, or logs), then inspects the tarball itself and writes the output to `download/`:
 
 ```
-download/headscale-easy-manager-v0.3.2-beta.5.tar.gz
-download/headscale-easy-manager-v0.3.2-beta.5.tar.gz.sha256
+download/headscale-easy-manager-v0.3.2-beta.6.tar.gz
+download/headscale-easy-manager-v0.3.2-beta.6.tar.gz.sha256
 ```
 
 ## Folder layout
