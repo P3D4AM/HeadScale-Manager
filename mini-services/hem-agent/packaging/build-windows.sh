@@ -9,7 +9,7 @@
 #    the run.)
 #
 # Outputs (under packaging/dist/):
-#   hem-manager/                    contents of the Windows app folder:
+#   hem-manager/                    contents of the staged Windows package:
 #     ├─ hem-manager.exe            agent binary (bun --compile, Windows cross-compile)
 #     ├─ installer/                  installer repo — bundled next to the exe (v0.3.1 §1);
 #     │                              without it, the install wizard stops with a clear error.
@@ -19,9 +19,9 @@
 #     │                              Windows without winget/internet — run
 #     │                              install-tailscale.ps1 from the package folder.
 #     ├─ README-WINDOWS-FA.txt       quick-start guide (Persian)
-#     ├─ install.ps1                 install (LOCALAPPDATA + shortcuts, no Administrator)
-#     ├─ install-tailscale.ps1       OFFLINE Tailscale install from vendor/ (asks UAC once)
-#     └─ uninstall.ps1               uninstall
+#     └─ install-tailscale.ps1       OFFLINE Tailscale install from vendor/ (asks UAC once)
+#                                    (install.ps1/uninstall.ps1 are gone since v0.3.2-beta.7:
+#                                    the NSIS Setup in installer.nsi replaces them)
 #   linux-verify/hem-manager         Linux binary from the same source — "actually
 #                                    run" and verified (below); reason: the Windows
 #                                    exe cannot run on this Linux box; the Linux
@@ -30,7 +30,19 @@
 #                                    for testing on Windows itself). The packaged
 #                                    layout (installer/ next to the binary) is also
 #                                    replicated and checked for it.
-#   HeadscaleEasyManager-v<VER>-win64.zip (+ .sha256)
+#   HeadscaleEasyManager-Setup-v<VER>-win64.exe (+ .sha256)
+#                                    the real Windows installer (NSIS — v0.3.2-beta.7
+#                                    user report: the previous zip + install.ps1
+#                                    flow did not install: on a default Windows
+#                                    setup a .ps1 never runs on double-click because
+#                                    the ExecutionPolicy is Restricted, so "pressing
+#                                    install" did nothing). From this version the
+#                                    ONLY published Windows artifact is this Setup
+#                                    exe; the win64 zip is no longer built at all.
+#                                    The same installer is built and REALLY
+#                                    installed + uninstalled again on windows-latest
+#                                    in CI (ci.yml) — the compile here is the same
+#                                    packaging/build-installer.sh on both hosts.
 #
 # Live verification of the Linux binary (on every run of the script):
 #   1) /?token=… → Set-Cookie hem_token + index.html (Persian markers) — no-store
@@ -65,8 +77,8 @@ VERSION="${HEM_VERSION:-$(grep -m1 '"version"' "$AGENT_DIR/package.json" | sed -
 DIST="$SCRIPT_DIR/dist"
 STAGE="$DIST/hem-manager"
 LINUX_DIR="$DIST/linux-verify"
-ZIP_NAME="HeadscaleEasyManager-v$VERSION-win64.zip"
-ZIP="$DIST/$ZIP_NAME"
+SETUP_NAME="HeadscaleEasyManager-Setup-v$VERSION-win64.exe"
+SETUP="$DIST/$SETUP_NAME"
 HEM_UI_PORT=3015
 
 log()  { printf '\033[1;36m[build-windows]\033[0m %s\n' "$*"; }
@@ -80,10 +92,11 @@ command -v python3 >/dev/null 2>&1 || fail "python3 is not on PATH — the Windo
 [ -d "$OUTER_DIR/.git" ] || fail "$OUTER_DIR is not a git repository — installer/ is built only from that repo's committed tree (no developer paths are assumed)."
 [ ! -e "$OUTER_DIR/headscale-easy-manager/.git" ] || fail "nested repository — the v0.3.1 fold was not done (headscale-easy-manager/.git exists)."
 [ -f "$OUTER_DIR/headscale-easy-manager/install.sh" ] || fail "install.sh is not in the headscale-easy-manager working tree — the committed tree (HEAD) must contain the Python repo (fold v0.3.1)."
-[ -f "$SCRIPT_DIR/templates/install.ps1" ]        || fail "template templates/install.ps1 is missing."
-[ -f "$SCRIPT_DIR/templates/uninstall.ps1" ]      || fail "template templates/uninstall.ps1 is missing."
 [ -f "$SCRIPT_DIR/templates/install-tailscale.ps1" ] || fail "template templates/install-tailscale.ps1 is missing."
-[ -f "$SCRIPT_DIR/templates/README-WINDOWS-FA.txt" ] || fail "template templates/README-WINDOWS-FA.txt is missing."
+[ -f "$SCRIPT_DIR/templates/README-WINDOWS-FA.txt" ]  || fail "template templates/README-WINDOWS-FA.txt is missing."
+[ -f "$SCRIPT_DIR/installer.nsi" ]                    || fail "installer.nsi is missing — the NSIS setup script is the Windows installer since v0.3.2-beta.7."
+[ -f "$SCRIPT_DIR/build-installer.sh" ]               || fail "build-installer.sh is missing — the NSIS setup cannot be compiled without it."
+command -v makensis >/dev/null 2>&1 || fail "makensis (NSIS 3.x) is not on PATH — required for the Windows Setup (Debian: apt-get install nsis)."
 [ -f "$SCRIPT_DIR/fetch-tailscale-msi.sh" ]        || fail "fetch-tailscale-msi.sh is missing — the offline Tailscale bundle cannot be verified without it."
 log "version: $VERSION | agent: $AGENT_DIR | outer project: $OUTER_DIR"
 
@@ -145,7 +158,7 @@ PYGUARD
 # Syntax check with PowerShell's own Parser — when pwsh is available (optional/honest)
 parse_ps1_guard() {
   if command -v pwsh >/dev/null 2>&1; then
-    log "Syntax-checking install.ps1/uninstall.ps1 with PowerShell's own Parser …"
+    log "Syntax-checking the staged .ps1 file(s) with PowerShell's own Parser …"
     for f in "$@"; do
       PS1FILE="$f" pwsh -NoProfile -Command '
         $errs = $null; $tok = $null
@@ -231,28 +244,27 @@ bun build --compile --target=bun-windows-x64 "$AGENT_DIR/index.ts" \
 # ----------------------------------------------------------------------------
 # Single source: packaging/templates/ — tracked in git, with their byte
 # contract (UTF-8 BOM + CRLF only + no smart quotes) enforced by
-# guard_windows_text.
-# Root cause of the v0.3.2-beta.1 bug: a bash heredoc wrote "UTF-8 without
-# BOM" + "LF"; Windows PowerShell 5.1 read it with the ANSI code page and hit
-# the Parser bug.
+# guard_windows_text. The BOM+CRLF contract stays: install-tailscale.ps1 and
+# README-WINDOWS-FA.txt still ship as files inside the installed folder.
+# (install.ps1/uninstall.ps1 were REMOVED in v0.3.2-beta.7 — replaced by the
+# real NSIS Setup; on a default Windows box a .ps1 never runs on
+# double-click because the ExecutionPolicy is Restricted, which is exactly
+# why "pressing install" did nothing.)
 # ----------------------------------------------------------------------------
-log "Staging Windows text files from templates (install.ps1 / uninstall.ps1 / install-tailscale.ps1 / README) …"
-cp "$SCRIPT_DIR/templates/install.ps1"           "$STAGE/install.ps1"
-cp "$SCRIPT_DIR/templates/uninstall.ps1"         "$STAGE/uninstall.ps1"
+log "Staging Windows text files from templates (install-tailscale.ps1 / README) …"
 cp "$SCRIPT_DIR/templates/install-tailscale.ps1" "$STAGE/install-tailscale.ps1"
 # @VERSION@ → $VERSION — this is the only substitution; every other byte is untouched.
 # (Versions never contain & or \; if they ever do, escaping must be added here.)
 sed "s/@VERSION@/$VERSION/g" "$SCRIPT_DIR/templates/README-WINDOWS-FA.txt" > "$STAGE/README-WINDOWS-FA.txt"
-# Byte guard — all templates and outputs
-guard_windows_text "$SCRIPT_DIR/templates/install.ps1" "$SCRIPT_DIR/templates/uninstall.ps1" \
-  "$SCRIPT_DIR/templates/install-tailscale.ps1" "$SCRIPT_DIR/templates/README-WINDOWS-FA.txt" \
-  "$STAGE/install.ps1" "$STAGE/uninstall.ps1" "$STAGE/install-tailscale.ps1" "$STAGE/README-WINDOWS-FA.txt" \
+# Byte guard — templates and outputs
+guard_windows_text "$SCRIPT_DIR/templates/install-tailscale.ps1" "$SCRIPT_DIR/templates/README-WINDOWS-FA.txt" \
+  "$STAGE/install-tailscale.ps1" "$STAGE/README-WINDOWS-FA.txt" \
   || fail "Windows text-file guard rejected the files — contract: UTF-8 BOM + CRLF only + no U+2018..U+201D (review the templates)."
 if grep -q "@VERSION@" "$STAGE/README-WINDOWS-FA.txt"; then
   fail "output README still contains @VERSION@ — the version substitution did not happen."
 fi
 grep -q "نسخهٔ $VERSION" "$STAGE/README-WINDOWS-FA.txt" || fail "output README lacks the Persian version marker for $VERSION."
-parse_ps1_guard "$STAGE/install.ps1" "$STAGE/uninstall.ps1" "$STAGE/install-tailscale.ps1"
+parse_ps1_guard "$STAGE/install-tailscale.ps1"
 
 # ----------------------------------------------------------------------------
 # 2-c) OFFLINE Tailscale bundle — the official MSI, pinned + digest-verified
@@ -481,76 +493,46 @@ trap - EXIT
 log "live verification of the Linux binary completed — ssh2/exec/UI/token all work for real."
 
 # ----------------------------------------------------------------------------
-# 4) zip + sha256
+# 4) Windows Setup (NSIS) + sha256 — the ONLY Windows artifact
 # ----------------------------------------------------------------------------
-log "Building $ZIP_NAME …"
-(cd "$DIST" && rm -f "$ZIP_NAME" && zip -r -q "$ZIP_NAME" hem-manager)
-(cd "$DIST" && sha256sum "$ZIP_NAME" > "$ZIP_NAME.sha256")
+# v0.3.2-beta.7 (user report): the win64 zip is no longer built at all.
+# The staged package becomes one real installer: per-user Setup exe with
+# shortcuts, an Add/Remove entry and a proper uninstaller — no PowerShell
+# knowledge, no ExecutionPolicy trap. The identical script is compiled and
+# REALLY installed + uninstalled on windows-latest in CI.
+# ----------------------------------------------------------------------------
+log "Building $SETUP_NAME (NSIS) …"
+bash "$SCRIPT_DIR/build-installer.sh" "$STAGE" "$SETUP" "$VERSION" \
+  || fail "the NSIS Setup could not be compiled."
+[ -f "$SETUP" ] || fail "the NSIS Setup was not created."
+# Sanity: the installer carries the whole ~140 MB package compressed; anything
+# smaller than 20 MB means makensis packed an (almost) empty payload.
+SETUP_SIZE="$(stat -c%s "$SETUP")"
+[ "$SETUP_SIZE" -gt 20971520 ] || fail "the NSIS Setup is only $SETUP_SIZE bytes — the payload is missing."
+(cd "$DIST" && sha256sum "$SETUP_NAME" > "$SETUP_NAME.sha256")
+# The staged Tailscale MSI must still be the pinned official one before it
+# enters the installer (a corrupted or swapped vendor tree is never shipped).
+TS_MSI_PINNED_SHA="$(grep -m1 '^TS_MSI_SHA256=' "$SCRIPT_DIR/fetch-tailscale-msi.sh" | cut -d'"' -f2)"
+TS_MSI_STAGED="$(ls "$STAGE"/vendor/tailscale/tailscale-setup-*-amd64.msi | head -1)"
+TS_MSI_STAGED_SHA="$(sha256sum "$TS_MSI_STAGED" | cut -d' ' -f1)"
+[ "$TS_MSI_STAGED_SHA" = "$TS_MSI_PINNED_SHA" ] \
+  || fail "the staged Tailscale MSI does not match the pinned SHA-256 — refusing to build the installer."
 
 echo
 log "================= final output ================="
-log "zip     : $ZIP ($(du -h "$ZIP" | cut -f1))"
-log "sha256  : $(cut -d' ' -f1 "$DIST/$ZIP_NAME.sha256")"
-log "exe     : $STAGE/hem-manager.exe ($(du -h "$STAGE/hem-manager.exe" | cut -f1))"
-log "ui      : $STAGE/ui ($(du -sh "$STAGE/ui" | cut -f1))"
+log "setup   : $SETUP ($(du -h "$SETUP" | cut -f1))"
+log "sha256  : $(cut -d' ' -f1 "$DIST/$SETUP_NAME.sha256")"
+log "payload : $STAGE ($(du -sh "$STAGE" | cut -f1))"
 log "linux  : $LINUX_DIR/hem-manager ($(du -h "$LINUX_DIR/hem-manager" | cut -f1)) — live-tested"
 echo
-log "zip contents:"
-# File membership is checked with a "one-shot listing held in a variable" —
-# not `unzip -l | grep -q`. Reason: under pipefail, grep -q with an early
-# match (e.g. ui/index.html near the top of the listing) kills unzip with
-# SIGPIPE, the pipeline exits 141, and a "file missing" false failure is
-# produced — the same pattern recorded in release.sh (the 14:27 run) that
-# was mistakenly reintroduced during the v0.3.2-beta.2 checks.
-ZIP_LISTING="$(unzip -l "$ZIP")"
-printf '%s\n' "$ZIP_LISTING" | sed 's/^/  /'
-LF=$'\n'
-ZIP_NAMES="$LF$(printf '%s\n' "$ZIP_LISTING" | awk 'NR>3 && NF==4 {print $4}')$LF"
-zip_has() { # $1 = exact entry name — exit status 0 means present
-  case "$ZIP_NAMES" in *"$LF$1$LF"*) return 0 ;; *) return 1 ;; esac
-}
-# the zip must contain the installer — a package without an installer is never "built".
-zip_has "hem-manager/installer/install.sh" \
-  || fail "zip is missing installer/install.sh — a package without an installer is never built."
-# the zip must contain all the app's side files (v0.3.2-beta.2 regression):
-# ui/, the Windows scripts, and the guide — an incomplete package is never "built".
-zip_has "hem-manager/ui/index.html" \
-  || fail "zip is missing ui/index.html — a package without a UI is never built."
-zip_has "hem-manager/install.ps1" \
-  || fail "zip is missing install.ps1."
-zip_has "hem-manager/uninstall.ps1" \
-  || fail "zip is missing uninstall.ps1."
-zip_has "hem-manager/install-tailscale.ps1" \
-  || fail "zip is missing install-tailscale.ps1 — the offline Tailscale installer script is part of the package."
-TS_MSI_ZIP_NAME="$(basename "${TS_MSI_PATH:-}")"
-[ -n "$TS_MSI_ZIP_NAME" ] || fail "TS_MSI_PATH was not set — the MSI bundling step did not run."
-zip_has "hem-manager/vendor/tailscale/$TS_MSI_ZIP_NAME" \
-  || fail "zip is missing vendor/tailscale/$TS_MSI_ZIP_NAME — the OFFICIAL Tailscale MSI must ship inside the package (user directive: local/offline install)."
-zip_has "hem-manager/README-WINDOWS-FA.txt" \
-  || fail "zip is missing README-WINDOWS-FA.txt."
-# and the bytes of the text files inside the zip must satisfy the same contract (BOM+CRLF).
-rm -rf "$DIST/zip-guard" && mkdir -p "$DIST/zip-guard"
-unzip -q "$ZIP" "hem-manager/install.ps1" "hem-manager/uninstall.ps1" "hem-manager/install-tailscale.ps1" "hem-manager/README-WINDOWS-FA.txt" -d "$DIST/zip-guard"
-guard_windows_text "$DIST/zip-guard/hem-manager/install.ps1" "$DIST/zip-guard/hem-manager/uninstall.ps1" "$DIST/zip-guard/hem-manager/install-tailscale.ps1" "$DIST/zip-guard/hem-manager/README-WINDOWS-FA.txt" \
-  || fail "text files inside the zip violate the BOM+CRLF contract."
-grep -q "@VERSION@" "$DIST/zip-guard/hem-manager/README-WINDOWS-FA.txt" && fail "README inside the zip still contains @VERSION@."
-grep -q "نسخهٔ $VERSION" "$DIST/zip-guard/hem-manager/README-WINDOWS-FA.txt" || fail "README inside the zip lacks the Persian version marker for $VERSION."
-# the MSI inside the zip must be byte-identical to the pinned official one
-# (digest re-verified — a corrupted or swapped zip is never shipped silently)
-unzip -q "$ZIP" "hem-manager/vendor/tailscale/$TS_MSI_ZIP_NAME" -d "$DIST/zip-guard"
-TS_MSI_PINNED_SHA="$(grep -m1 '^TS_MSI_SHA256=' "$SCRIPT_DIR/fetch-tailscale-msi.sh" | cut -d'"' -f2)"
-TS_MSI_ZIP_SHA="$(sha256sum "$DIST/zip-guard/hem-manager/vendor/tailscale/$TS_MSI_ZIP_NAME" | cut -d' ' -f1)"
-[ "$TS_MSI_ZIP_SHA" = "$TS_MSI_PINNED_SHA" ] \
-  || fail "the Tailscale MSI inside the zip does not match the pinned SHA-256 — refusing to ship."
-log "verified inside the zip: install-tailscale.ps1 (BOM+CRLF) + $TS_MSI_ZIP_NAME (SHA-256 = pinned)."
-rm -rf "$DIST/zip-guard"
+log "Honest note: the Setup exe and the Windows exe inside it are cross-compiles of this same source;"
+log "neither can run on this Linux box. The Linux binary from the same source was verified live (UI,"
+log "token/cookie, TOFU connection, real SSH exec), and the identical NSIS script is really installed"
+log "and uninstalled on windows-latest in CI. Testing on your own Windows machine remains the final"
+log "word — report anything that misbehaves."
 echo
 
 # Clean up the obsolete cache (v0.3.1 §1): ui-out is no longer an input or an
 # output; the UI is always built fresh. This folder is git-ignored.
 rm -rf "$AGENT_DIR/ui-out"
 log "removed the stale ui-out folder (obsolete cache)."
-log "Honest note: the Windows exe is a cross-compile of this same source and"
-log "cannot run on this Linux box; the Linux binary from the same source was"
-log "verified live (UI, token/cookie, TOFU connection, real SSH exec). Testing"
-log "on Windows itself must be repeated on real Windows at the first opportunity."

@@ -57,6 +57,10 @@ jobs:
       - name: Install dependencies (root - UI)
         run: bun install --frozen-lockfile
 
+      - name: Install NSIS (Windows Setup compiler)
+        shell: pwsh
+        run: choco install -y nsis
+
       - name: Install dependencies (hem-agent)
         working-directory: mini-services/hem-agent
         run: bun install --frozen-lockfile
@@ -86,8 +90,11 @@ jobs:
 
       # "Packaged layout" stage: hem-manager.exe + ui/ + installer/ next to each
       # other — exactly what build-windows.sh creates in the official package
-      # (v0.3.1 §1).
-      - name: Stage package + compile hem-manager.exe
+      # (v0.3.1 §1). Since v0.3.2-beta.7 this stage also produces the real
+      # Windows Setup (NSIS): the same packaging/build-installer.sh as on the
+      # Linux build host compiles it here on real Windows, and the next step
+      # really installs and uninstalls it.
+      - name: Stage package + compile hem-manager.exe + build the Setup
         shell: bash
         run: |
           set -euo pipefail
@@ -95,8 +102,6 @@ jobs:
           cp -a out/. stage/ui/
           git archive HEAD:headscale-easy-manager | tar -x -C stage/installer
           test -f stage/installer/install.sh
-          cp mini-services/hem-agent/packaging/templates/install.ps1           stage/install.ps1
-          cp mini-services/hem-agent/packaging/templates/uninstall.ps1         stage/uninstall.ps1
           cp mini-services/hem-agent/packaging/templates/install-tailscale.ps1 stage/install-tailscale.ps1
           # OFFLINE Tailscale bundle (user directive): the official MSI, pinned
           # version + SHA-256 — installed locally via install-tailscale.ps1.
@@ -107,6 +112,15 @@ jobs:
           test -f stage/hem-manager.exe
           echo "SHA-256 (hem-manager.exe):"
           sha256sum stage/hem-manager.exe
+          # README with the version substituted — same as build-windows.sh
+          VERSION="$(grep -m1 '"version"' mini-services/hem-agent/package.json | sed -E 's/.*"version": *"([^"]+)".*/\1/')"
+          sed "s/@VERSION@/$VERSION/g" mini-services/hem-agent/packaging/templates/README-WINDOWS-FA.txt > stage/README-WINDOWS-FA.txt
+          grep -q "نسخهٔ $VERSION" stage/README-WINDOWS-FA.txt
+          # the real Setup exe — compiled from the same installer.nsi as the
+          # Linux release build (single source: packaging/build-installer.sh)
+          bash mini-services/hem-agent/packaging/build-installer.sh \
+            stage "hem-setup/HeadscaleEasyManager-Setup-v$VERSION-win64.exe" "$VERSION"
+          test -f "hem-setup/HeadscaleEasyManager-Setup-v$VERSION-win64.exe"
 
       # Really run the EXE with an explicit token — the same live-check chain
       # as build-windows.sh (which runs against the same-source Linux binary),
@@ -338,32 +352,25 @@ jobs:
           if [ "$errors" -ne 0 ]; then exit 1; fi
 
       # "Real Windows PowerShell 5.1" — this step runs with shell: powershell
-      # (on windows-latest that IS Windows PowerShell 5.1, not pwsh 7).
-      # The installer templates are English-only/pure ASCII (user directive
-      # v0.3.2-beta.3), so the markers below are plain ASCII strings — immune
-      # to the PS 5.1 reads-file-without-BOM-as-ANSI trap by construction.
-      # The scripts are invoked through a child "powershell.exe -File" so their
-      # Write-Host output is captured through the process stdout — exactly the
-      # way a user runs them (a direct "& script | Out-String" pipe would miss
-      # the Information stream in PS 5.1).
-      - name: Windows PowerShell 5.1 - parse templates + real install/uninstall
+      # (on windows-latest that IS Windows PowerShell 5.1, not pwsh 7). The
+      # shipped script template (install-tailscale.ps1) is English-only/pure
+      # ASCII (user directive v0.3.2-beta.3), so the markers below are plain
+      # ASCII strings — immune to the PS 5.1 reads-file-without-BOM-as-ANSI
+      # trap by construction. The script is invoked through a child
+      # "powershell.exe -File" so its Write-Host output is captured through
+      # the process stdout — exactly the way a user runs it.
+      # Since v0.3.2-beta.7 the old "run install.ps1/uninstall.ps1" checks are
+      # replaced by the REAL thing: the NSIS Setup built in the stage step is
+      # installed silently (/S), verified (files, shortcuts, ARP entry, the
+      # installed exe refuses to start without auth), and uninstalled again
+      # (/S) — the exact flow a Windows user gets.
+      - name: Windows Setup (NSIS) - PS 5.1 parse + real silent install + uninstall
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
-          # English markers (pure ASCII — the templates are English-only since v0.3.2-beta.3):
-          #   m1 = "Headscale Easy Manager" (product name in string literals)
-          #   m2 = "Installation complete." (install success)
-          #   m3 = "Uninstalled."           (uninstall success)
-          $m1 = 'Headscale Easy Manager'
-          $m2 = 'Installation complete.'
-          $m3 = 'Uninstalled.'
 
-          # --- 1) Parse with the real PowerShell 5.1 parser ---------------
-          foreach ($f in @('mini-services\hem-agent\packaging\templates\install.ps1',
-                           'mini-services\hem-agent\packaging\templates\uninstall.ps1',
-                           'mini-services\hem-agent\packaging\templates\install-tailscale.ps1',
-                           'stage\install.ps1',
-                           'stage\uninstall.ps1',
+          # --- 1) Parse the shipped template with the real PowerShell 5.1 parser
+          foreach ($f in @('mini-services\hem-agent\packaging\templates\install-tailscale.ps1',
                            'stage\install-tailscale.ps1')) {
             $errs = $null; $tok = $null
             $ast = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $f), [ref]$tok, [ref]$errs)
@@ -389,85 +396,102 @@ jobs:
               exit 1
             }
             Write-Host ("ASCII OK: {0} - pure ASCII (BOM included)" -f $f)
-
-            # Key English strings must survive intact into the AST
-            $hits = $ast.FindAll({ param($n)
-              $n -is [System.Management.Automation.Language.StringConstantExpressionAst] -and
-              $n.Value.Contains($m1) }, $true)
-            if ($hits.Count -lt 1) {
-              Write-Host ("STRING CHECK FAIL: {0} - product-name string did not survive to AST" -f $f)
-              exit 1
-            }
-            Write-Host ("STRING OK: {0} - product-name strings intact in AST ({1} hits)" -f $f, $hits.Count)
           }
 
-          # --- 1-b) OFFLINE Tailscale bundle must be staged (user directive) --
-          $msi = Get-ChildItem -Path stage\vendor\tailscale -Filter 'tailscale-setup-*-amd64.msi' -ErrorAction Stop |
+          # --- 2) Real silent install (/S) of the NSIS Setup ----------------
+          $instDir = Join-Path $env:LOCALAPPDATA 'Programs\HeadscaleEasyManager'
+          $setup = Get-ChildItem -Path .\hem-setup -Filter 'HeadscaleEasyManager-Setup-v*-win64.exe' |
             Select-Object -First 1
-          if (-not $msi) { Write-Host 'MSI FAIL: no bundled Tailscale MSI in stage/vendor/tailscale'; exit 1 }
-          if ($msi.Length -lt 10MB) { Write-Host ("MSI FAIL: suspicious size {0} bytes" -f $msi.Length); exit 1 }
-          Write-Host ("MSI OK: {0} ({1:N1} MB)" -f $msi.Name, ($msi.Length / 1MB))
+          if (-not $setup) { Write-Host 'SETUP FAIL: the Setup exe was not built'; exit 1 }
+          Write-Host ("SETUP: {0} ({1:N1} MB)" -f $setup.Name, ($setup.Length / 1MB))
+          $p = Start-Process -FilePath $setup.FullName -ArgumentList '/S' -PassThru -Wait
+          if ($p.ExitCode -ne 0) {
+            Write-Host ("SETUP FAIL: silent install exited {0}" -f $p.ExitCode); exit 1
+          }
+          Write-Host 'INSTALL OK: silent install exit 0'
 
-          # --- 2) Real install (LOCALAPPDATA + shortcuts, no admin) -------
-          # Child powershell.exe -File: the exact way a user runs it, and the
-          # only way Write-Host output is capturable through process stdout.
-          $installOut = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$PWD\stage\install.ps1" | Out-String
-          $dest = Join-Path $env:LOCALAPPDATA 'HeadscaleEasyManager'
-          if (-not (Test-Path (Join-Path $dest 'hem-manager.exe'))) {
-            Write-Host "INSTALL FAIL: hem-manager.exe not copied to LOCALAPPDATA"
-            Write-Host $installOut
-            exit 1
+          foreach ($rel in @('hem-manager.exe','ui\index.html','installer\install.sh',
+                             'install-tailscale.ps1','README-WINDOWS-FA.txt','uninstall.exe')) {
+            if (-not (Test-Path (Join-Path $instDir $rel))) {
+              Write-Host ("INSTALL FAIL: missing {0}" -f $rel); exit 1
+            }
           }
-          Write-Host "INSTALL OK: hem-manager.exe in LOCALAPPDATA"
-          if (-not (Test-Path (Join-Path $dest 'ui\index.html'))) {
-            Write-Host "INSTALL FAIL: ui/ missing in destination"; exit 1
+          Write-Host 'INSTALL OK: all package files present (exe, ui, installer, texts, uninstaller)'
+          $msi = Get-ChildItem (Join-Path $instDir 'vendor\tailscale') -Filter 'tailscale-setup-*-amd64.msi' |
+            Select-Object -First 1
+          if (-not $msi -or $msi.Length -lt 10MB) {
+            Write-Host 'INSTALL FAIL: bundled Tailscale MSI missing/suspicious'; exit 1
           }
-          Write-Host "INSTALL OK: ui/ bundled"
-          if (-not (Test-Path (Join-Path $dest 'installer\install.sh'))) {
-            Write-Host "INSTALL FAIL: installer/ missing in destination"; exit 1
-          }
-          Write-Host "INSTALL OK: installer/ bundled"
+          Write-Host ("INSTALL OK: offline Tailscale MSI bundled ({0:N1} MB)" -f ($msi.Length / 1MB))
+
           $desktopLnk = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Headscale Easy Manager.lnk'
-          $startLnk   = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Headscale Easy Manager.lnk'
-          if (-not (Test-Path $desktopLnk)) { Write-Host "INSTALL FAIL: desktop shortcut missing"; exit 1 }
-          if (-not (Test-Path $startLnk))   { Write-Host "INSTALL FAIL: start menu shortcut missing"; exit 1 }
-          Write-Host "INSTALL OK: desktop + start menu shortcuts"
-          if (-not $installOut.Contains($m2)) {
-            Write-Host "INSTALL FAIL: success message missing/mangled in output"
-            Write-Host $installOut
+          $startLnk   = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Headscale Easy Manager\Headscale Easy Manager.lnk'
+          $tsLnk      = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Headscale Easy Manager\Install Tailscale (offline).lnk'
+          if (-not (Test-Path $desktopLnk)) { Write-Host 'INSTALL FAIL: desktop shortcut missing'; exit 1 }
+          if (-not (Test-Path $startLnk))   { Write-Host 'INSTALL FAIL: start menu shortcut missing'; exit 1 }
+          if (-not (Test-Path $tsLnk))      { Write-Host 'INSTALL FAIL: offline-Tailscale shortcut missing'; exit 1 }
+          Write-Host 'INSTALL OK: desktop + start-menu + offline-Tailscale shortcuts'
+
+          # --- 3) ARP entry (HKCU — per-user app) ----------------------------
+          $arpPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\HeadscaleEasyManager'
+          if (-not (Test-Path $arpPath)) { Write-Host 'INSTALL FAIL: no Add/Remove-Programs entry'; exit 1 }
+          $arp = Get-ItemProperty -Path $arpPath
+          if ($arp.DisplayName -ne 'Headscale Easy Manager') { Write-Host 'INSTALL FAIL: ARP DisplayName wrong'; exit 1 }
+          if ($arp.DisplayVersion -notmatch '^\d+\.\d+\.\d+') { Write-Host ("INSTALL FAIL: ARP DisplayVersion '{0}'" -f $arp.DisplayVersion); exit 1 }
+          if (-not $arp.EstimatedSize) { Write-Host 'INSTALL FAIL: ARP EstimatedSize missing'; exit 1 }
+          Write-Host ("INSTALL OK: ARP entry (v{0}, ~{1:N0} KB)" -f $arp.DisplayVersion, $arp.EstimatedSize)
+
+          # --- 4) The INSTALLED exe must execute (fail-closed, no hang risk) -
+          # Same contract as the fc checks above (stage exe): auth=token with
+          # no token must REFUSE to start (exit != 0 + AUTH_TOKEN_MISSING),
+          # never keep running as an open service. Bounded to 30 s.
+          $env:HEM_AGENT_AUTH = 'token'
+          Remove-Item Env:HEM_AGENT_TOKEN -ErrorAction SilentlyContinue
+          $env:HEM_AGENT_HOME = Join-Path $env:RUNNER_TEMP 'fc-installed-home'
+          $exe = Join-Path $instDir 'hem-manager.exe'
+          $fc = Start-Process -FilePath $exe -NoNewWindow -PassThru `
+                -RedirectStandardOutput "$env:RUNNER_TEMP\fc-installed.out" `
+                -RedirectStandardError  "$env:RUNNER_TEMP\fc-installed.err"
+          $deadline = (Get-Date).AddSeconds(30)
+          while (-not $fc.HasExited -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+          if (-not $fc.HasExited) {
+            Stop-Process -Id $fc.Id -Force
+            Remove-Item Env:HEM_AGENT_AUTH, Env:HEM_AGENT_HOME -ErrorAction SilentlyContinue
+            Write-Host 'INSTALL FAIL: the installed exe kept running without a token (must refuse to start)'
             exit 1
           }
-          Write-Host "INSTALL OK: output intact"
+          $fcOut = (Get-Content "$env:RUNNER_TEMP\fc-installed.out" -Raw) + (Get-Content "$env:RUNNER_TEMP\fc-installed.err" -Raw)
+          Remove-Item Env:HEM_AGENT_AUTH, Env:HEM_AGENT_HOME -ErrorAction SilentlyContinue
+          if ($fc.ExitCode -eq 0) { Write-Host 'INSTALL FAIL: installed exe exited 0 without a token'; exit 1 }
+          if (-not ($fcOut -match 'AUTH_TOKEN_MISSING')) {
+            Write-Host 'INSTALL FAIL: installed exe output lacks AUTH_TOKEN_MISSING:'; Write-Host $fcOut; exit 1
+          }
+          Write-Host ("INSTALL OK: installed hem-manager.exe runs fail-closed from {0} (exit {1}, AUTH_TOKEN_MISSING)" -f $instDir, $fc.ExitCode)
 
-          # --- 3) Real uninstall -------------------------------------------
-          $uninstallOut = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$PWD\stage\uninstall.ps1" | Out-String
+          # --- 5) Real silent uninstall (/S) ---------------------------------
+          $un = Start-Process -FilePath (Join-Path $instDir 'uninstall.exe') -ArgumentList '/S' -PassThru
+          $un.WaitForExit() | Out-Null
           $gone = $false
-          foreach ($i in 1..10) {
-            if (-not (Test-Path $dest)) { $gone = $true; break }
-            Start-Sleep -Seconds 1   # uninstall has an async rd fallback
+          foreach ($i in 1..60) {
+            if (-not (Test-Path $instDir)) { $gone = $true; break }
+            Start-Sleep -Seconds 1   # the uninstaller runs from a temp self-copy
           }
-          if (-not $gone) {
-            Write-Host "UNINSTALL FAIL: destination still exists: $dest"
-            Write-Host $uninstallOut
-            exit 1
-          }
-          Write-Host "UNINSTALL OK: destination removed"
-          if (Test-Path $desktopLnk) { Write-Host "UNINSTALL FAIL: desktop shortcut remains"; exit 1 }
-          if (Test-Path $startLnk)   { Write-Host "UNINSTALL FAIL: start menu shortcut remains"; exit 1 }
-          Write-Host "UNINSTALL OK: shortcuts removed"
-          if (-not $uninstallOut.Contains($m3)) {
-            Write-Host "UNINSTALL FAIL: success message missing/mangled"
-            Write-Host $uninstallOut
-            exit 1
-          }
-          Write-Host "UNINSTALL OK: output intact"
-          Write-Host "Windows PowerShell 5.1 checks all passed."
+          if (-not $gone) { Write-Host 'UNINSTALL FAIL: install dir still exists'; exit 1 }
+          Write-Host 'UNINSTALL OK: install dir removed'
+          if (Test-Path $desktopLnk) { Write-Host 'UNINSTALL FAIL: desktop shortcut remains'; exit 1 }
+          if (Test-Path (Split-Path $startLnk -Parent)) { Write-Host 'UNINSTALL FAIL: start menu folder remains'; exit 1 }
+          if (Test-Path $arpPath) { Write-Host 'UNINSTALL FAIL: ARP entry remains'; exit 1 }
+          if (Test-Path 'HKCU:\Software\HeadscaleEasyManager') { Write-Host 'UNINSTALL FAIL: HKCU Software key remains'; exit 1 }
+          Write-Host 'UNINSTALL OK: shortcuts + registry entries removed'
+          Write-Host 'Windows Setup (NSIS): all real-Windows checks passed.'
 
-      - name: Upload artifact (staged windows package)
+      - name: Upload artifact (staged windows package + built Setup)
         uses: actions/upload-artifact@v4
         with:
           name: hem-windows-stage
-          path: stage/
+          path: |
+            stage/
+            hem-setup/
           if-no-files-found: error
           retention-days: 7
 
@@ -492,8 +516,8 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install zip/unzip (build tooling)
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq zip unzip
+      - name: Install build tooling (NSIS for the Windows Setup)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq nsis
 
       - name: Install dependencies (root - UI)
         run: bun install --frozen-lockfile
@@ -566,29 +590,30 @@ jobs:
       # compile (cross) + the same-source Linux binary with a "real run" and
       # ~30 live checks (fail-closed, file log, token/cookie, real SSH TOFU
       # connection and exec on the test server at 127.0.0.1:2222) + the ps1
-      # byte guards (BOM/CRLF) + the zip.
-      - name: Windows package build + live verification (same-source linux binary)
+      # byte guards (BOM/CRLF) + the real NSIS Setup (since v0.3.2-beta.7 the
+      # only Windows artifact — the zip is no longer built).
+      - name: Windows Setup build + live verification (same-source linux binary)
         run: bash mini-services/hem-agent/packaging/build-windows.sh
 
-      - name: Verify windows zip artifacts
+      - name: Verify windows installer artifacts
         shell: bash
         run: |
           set -euo pipefail
           VERSION="$(grep -m1 '"version"' mini-services/hem-agent/package.json | sed -E 's/.*"version": *"([^"]+)".*/\1/')"
           DIST=mini-services/hem-agent/packaging/dist
-          test -f "$DIST/HeadscaleEasyManager-v$VERSION-win64.zip"
-          test -f "$DIST/HeadscaleEasyManager-v$VERSION-win64.zip.sha256"
-          ( cd "$DIST" && sha256sum -c "HeadscaleEasyManager-v$VERSION-win64.zip.sha256" )
-          echo "Windows zip verified."
+          test -f "$DIST/HeadscaleEasyManager-Setup-v$VERSION-win64.exe"
+          test -f "$DIST/HeadscaleEasyManager-Setup-v$VERSION-win64.exe.sha256"
+          ( cd "$DIST" && sha256sum -c "HeadscaleEasyManager-Setup-v$VERSION-win64.exe.sha256" )
+          echo "Windows Setup verified."
 
-      - name: Upload artifacts (tarball + zip + checksums)
+      - name: Upload artifacts (tarball + Setup + checksums)
         uses: actions/upload-artifact@v4
         with:
           name: hem-release-artifacts
           path: |
             download/*.tar.gz
             download/*.sha256
-            mini-services/hem-agent/packaging/dist/*.zip
+            mini-services/hem-agent/packaging/dist/*.exe
             mini-services/hem-agent/packaging/dist/*.sha256
           if-no-files-found: error
           retention-days: 7

@@ -1,65 +1,67 @@
 // Installer Parser-bug regression tests (v0.3.2-beta.2 — install.ps1;
-// v0.3.2-beta.3 — templates are English-only per user directive).
-//
-// Bug: until v0.3.2-beta.1 the Windows package text files were generated via
-// a bash heredoc: "UTF-8 without BOM" + "LF only". Windows PowerShell 5.1
-// reads a BOM-less file with the ANSI codepage (CP1256/CP1252) -> garbled
-// Persian text, and some Persian bytes got translated into "Unicode quote
-// characters" that the Parser recognizes as string delimiters. The proven
-// chain (with PowerShell's real Parser, reproducing the user's exact error):
-// line 9, the Persian letter lam (U+0644, D9 84 -> byte 84 -> „ U+201E) closed
-// the double-quoted string
-// early; the " at the end of line 9 opened a new string closed at line 41 by
-// ” (from — i.e. E2 80 94 -> byte 94 -> U+201D); the ' at the end of line 41
-// opened a single-quoted string closed by the ' at the start of line 42 ->
-// naked tokens -> "Unexpected token ')'" at 42:104 and the trailing ' of
-// line 42 opened a never-closed string -> "string missing terminator" at
-// 42:106 — exactly the user's error. Full delimiter set (all 7 characters
-// tested with the real Parser): single quotes U+2018/U+2019/U+201A/U+201B
-// (U+0643 ghaf -> ‚) and double quotes U+201C/U+201D/U+201E (— -> ” and lam -> „).
-//
-// v0.3.2-beta.3: install.ps1/uninstall.ps1 are now pure-ASCII English — the
-// whole risk class is eliminated — but the byte contract below stays locked:
+// v0.3.2-beta.3 — templates are English-only per user directive;
+// v0.3.2-beta.7 — install.ps1/uninstall.ps1 are GONE: a real NSIS Setup
+// exe replaced them, because on a default Windows box a .ps1 never runs on
+// double-click — the ExecutionPolicy is Restricted, so "pressing install"
+// did nothing (the user report behind the installer). The shipped text
+// files are now install-tailscale.ps1 + README-WINDOWS-FA.txt, plus the
+// NSIS script installer.nsi — the byte contracts below stay locked:
 //   1) UTF-8 BOM (precondition for correct reading by PS 5.1);
 //   2) CRLF only;
 //   3) no U+2018..U+201D characters (smart quotes — the Parser killer);
-//   4) key English strings of the installer survive intact ("Run anyway" etc.);
+//   4) key English strings of the shipped scripts survive intact;
 //   5) README (Persian end-user guide, opened in Notepad — not terminal):
 //      @VERSION@ placeholder + troubleshooting section;
 //   6) if pwsh is available: syntax check with "PowerShell's own Parser"
 //      (honest: without pwsh this part is skipped — Windows CI with real
 //      Windows PowerShell 5.1 does it; parts 1-5 always run).
-//   7) NEW: installer templates must contain NO Persian/Arabic-script
+//   7) shipped installer scripts must contain NO Persian/Arabic-script
 //      characters at all (user directive: terminal = English-only; this
 //      also removes every mojibake/RTL rendering risk on Windows consoles).
+//   8) NEW (v0.3.2-beta.7): the NSIS installer contract — installer.nsi is
+//      pure ASCII, per-user (RequestExecutionLevel user), installs the full
+//      staged package, writes a real uninstaller, registers in
+//      Add/Remove-Programs, and invokes PowerShell with
+//      -ExecutionPolicy Bypass for the offline-Tailscale shortcut (the
+//      exact trap that made install.ps1 unrunnable on default Windows).
 
 import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-const TPL = path.join(import.meta.dir, "..", "packaging", "templates");
+const PKG = path.join(import.meta.dir, "..", "packaging");
+const TPL = path.join(PKG, "templates");
+const NSI = path.join(PKG, "installer.nsi");
 const BOM = Buffer.from([0xef, 0xbb, 0xbf]);
+
+// The text files that still ship inside the installed folder
+const SHIPPED_PS1 = ["install-tailscale.ps1"] as const;
 
 function bytes(p: string): Buffer {
   return fs.readFileSync(p);
 }
 
 test("T1 templates exist", () => {
-  for (const f of ["install.ps1", "uninstall.ps1", "install-tailscale.ps1", "README-WINDOWS-FA.txt"]) {
+  for (const f of [...SHIPPED_PS1, "README-WINDOWS-FA.txt"]) {
     expect(fs.existsSync(path.join(TPL, f))).toBe(true);
   }
+  expect(fs.existsSync(NSI)).toBe(true);
+  // v0.3.2-beta.7: the old scripts are gone for good — a real Setup exe
+  // replaced them; shipping them again would resurrect the unrunnable flow.
+  expect(fs.existsSync(path.join(TPL, "install.ps1"))).toBe(false);
+  expect(fs.existsSync(path.join(TPL, "uninstall.ps1"))).toBe(false);
 });
 
 test("T2 have UTF-8 BOM (precondition for correct reading by Windows PowerShell 5.1)", () => {
-  for (const f of ["install.ps1", "uninstall.ps1", "install-tailscale.ps1", "README-WINDOWS-FA.txt"]) {
+  for (const f of [...SHIPPED_PS1, "README-WINDOWS-FA.txt"]) {
     const b = bytes(path.join(TPL, f));
     expect(b.subarray(0, 3).equals(BOM)).toBe(true);
   }
 });
 
 test("T3 CRLF only — no lone LF/CR and the file ends with CRLF", () => {
-  for (const f of ["install.ps1", "uninstall.ps1", "install-tailscale.ps1", "README-WINDOWS-FA.txt"]) {
+  for (const f of [...SHIPPED_PS1, "README-WINDOWS-FA.txt"]) {
     const body = bytes(path.join(TPL, f)).subarray(3);
     const stripped = Buffer.from(body); // mutable copy
     // counting by substitution: lone lf = total LF minus CRLF
@@ -79,7 +81,7 @@ test("T3 CRLF only — no lone LF/CR and the file ends with CRLF", () => {
 });
 
 test("T4 no Unicode quote characters (U+2018..U+201E) — the Parser killer", () => {
-  for (const f of ["install.ps1", "uninstall.ps1", "install-tailscale.ps1", "README-WINDOWS-FA.txt"]) {
+  for (const f of [...SHIPPED_PS1, "README-WINDOWS-FA.txt"]) {
     const text = bytes(path.join(TPL, f)).toString("utf8");
     for (const ch of text) {
       const c = ch.codePointAt(0) ?? 0;
@@ -93,17 +95,7 @@ test("T4 no Unicode quote characters (U+2018..U+201E) — the Parser killer", ()
   }
 });
 
-test("T5 key English installer strings intact (install/uninstall messages — no corrupted text)", () => {
-  const install = bytes(path.join(TPL, "install.ps1")).toString("utf8");
-  expect(install).toContain("Installing Headscale Easy Manager from:");
-  expect(install).toContain('"More info"');
-  expect(install).toContain('"Run anyway"');
-  expect(install).toContain("the app has no digital signature");
-  expect(install).toContain("Installation complete.");
-  expect(install).toContain("Honest note");
-  const uninstall = bytes(path.join(TPL, "uninstall.ps1")).toString("utf8");
-  expect(uninstall).toContain("Uninstalled.");
-  expect(uninstall).toContain("changes nothing on your server");
+test("T5 key English installer strings intact (no corrupted text)", () => {
   // v0.3.2-beta.5: the OFFLINE Tailscale installer (bundled MSI) — key strings
   const ts = bytes(path.join(TPL, "install-tailscale.ps1")).toString("utf8");
   expect(ts).toContain("OFFLINE Tailscale installer");
@@ -118,7 +110,7 @@ test("T5b installer scripts are English-only — zero Arabic-script characters (
   // Terminal output must be English-only per the user's directive. This also
   // eliminates the entire mojibake/RTL-rendering risk class on Windows
   // consoles (the root cause of the original Parser bug).
-  for (const f of ["install.ps1", "uninstall.ps1", "install-tailscale.ps1"]) {
+  for (const f of [...SHIPPED_PS1]) {
     // subarray(3) skips the UTF-8 BOM (U+FEFF would false-positive in the
     // Arabic presentation-forms range below).
     const text = bytes(path.join(TPL, f)).subarray(3).toString("utf8");
@@ -146,14 +138,16 @@ test("T6 README: @VERSION@ placeholder + troubleshooting section + diagnostic lo
   expect(readme).toContain("۶) نصب آفلاین Tailscale");
   expect(readme).toContain("install-tailscale.ps1");
   expect(readme).toContain("vendor\\tailscale");
+  // v0.3.2-beta.7: the README must document the Setup exe (not install.ps1)
+  expect(readme).toContain("HeadscaleEasyManager-Setup-v@VERSION@-win64.exe");
+  expect(readme).toContain("uninstall.exe");
 });
 
 // ---------------------------------------------------------------------------
 // T7 — syntax check with "PowerShell's own Parser" (if pwsh is available).
-// Reproduces the same error class the user saw, this time on the healthy
-// file — it must report zero errors. Without pwsh, this part is reported as
-// "not performed" (environmental skipIf; T1..T6 always run and no test is
-// ever removed/weakened).
+// The shipped script must report zero errors. Without pwsh, this part is
+// reported as "not performed" (environmental skipIf; T1..T6 always run and
+// no test is ever removed/weakened).
 // ---------------------------------------------------------------------------
 const hasPwsh = (() => {
   const r = spawnSync("pwsh", ["-NoProfile", "-Command", "$PSVersionTable.PSVersion.ToString()"], {
@@ -165,7 +159,7 @@ const hasPwsh = (() => {
 
 const psParseScript = `
 $bad = 0
-foreach ($f in @("install.ps1", "uninstall.ps1", "install-tailscale.ps1")) {
+foreach ($f in @("install-tailscale.ps1")) {
   $p = Join-Path $env:PS1TPL $f
   $errs = $null; $tok = $null
   $null = [System.Management.Automation.Language.Parser]::ParseFile($p, [ref]$tok, [ref]$errs)
@@ -174,19 +168,10 @@ foreach ($f in @("install.ps1", "uninstall.ps1", "install-tailscale.ps1")) {
     $bad = 1
   }
 }
-# Key installer strings must survive into the AST (i.e. they display correctly at run time)
-$errsI = $null; $tokI = $null
-$astI = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $env:PS1TPL "install.ps1"), [ref]$tokI, [ref]$errsI)
-$strs = @()
-$strs += $astI.FindAll({$args[0] -is [System.Management.Automation.Language.StringConstantExpressionAst]}, $true) | ForEach-Object { $_.Value }
-$strs += $astI.FindAll({$args[0] -is [System.Management.Automation.Language.ExpandableStringExpressionAst]}, $true) | ForEach-Object { $_.Value }
-foreach ($m in @('"Run anyway"', 'the app has no digital signature', 'Installation complete.')) {
-  if (-not ($strs | Where-Object { $_ -like ("*" + $m + "*") })) { Write-Output ("MISSING " + $m); $bad = 1 }
-}
 if ($bad -eq 0) { Write-Output "PARSE+AST OK" } else { exit 1 }
 `;
 
-test.skipIf(!hasPwsh)("T7 real PowerShell Parser: install/uninstall zero errors + key strings reach the AST", () => {
+test.skipIf(!hasPwsh)("T7 real PowerShell Parser: install-tailscale.ps1 zero errors", () => {
   const r = spawnSync("pwsh", ["-NoProfile", "-Command", psParseScript], {
     encoding: "utf8",
     timeout: 60_000,
@@ -198,5 +183,72 @@ test.skipIf(!hasPwsh)("T7 real PowerShell Parser: install/uninstall zero errors 
 });
 
 if (!hasPwsh) {
-  console.warn("[ps1-encoding] honest note: pwsh is not on PATH — T7 (real Parser) was not performed in this environment; T1..T6 ran. Windows CI with real Windows PowerShell 5.1 performs this check.");
+  console.log("[ps1-encoding] honest note: pwsh is not available here — the Parser check (T7) did not run; Windows CI runs it with real Windows PowerShell 5.1.");
 }
+
+// ---------------------------------------------------------------------------
+// T8 — the NSIS installer contract (v0.3.2-beta.7): installer.nsi is what
+// build-installer.sh compiles into the Setup exe on BOTH the Linux build
+// host and the Windows CI host, so it is locked here the same way the ps1
+// byte contract is: pure ASCII, per-user, full package, real uninstaller,
+// ARP registration, and the -ExecutionPolicy Bypass shortcut.
+// ---------------------------------------------------------------------------
+test("T8 installer.nsi — exists and is pure ASCII (makensis reads it on every build host)", () => {
+  const raw = bytes(NSI);
+  // No BOM expected (NSIS does not want one); pure ASCII means every byte.
+  const nonAscii = [...raw].filter((b) => b > 0x7f).length;
+  expect(nonAscii).toBe(0);
+});
+
+test("T8b installer.nsi — per-user contract (the reason the installer exists)", () => {
+  const nsi = bytes(NSI).toString("utf8");
+  // No Administrator, no UAC — the app installs into LOCALAPPDATA. The default
+  // dir goes through ${APPNAMENOSS} — assert the define AND its use.
+  expect(nsi).toContain("RequestExecutionLevel user");
+  expect(nsi).toContain('!define APPNAMENOSS   "HeadscaleEasyManager"');
+  expect(nsi).toContain('InstallDir "$LOCALAPPDATA\\Programs\\${APPNAMENOSS}"');
+  // The old trap may never come back: PowerShell, if invoked, must always
+  // be invoked with an explicit -ExecutionPolicy Bypass.
+  expect(nsi).toContain('-NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\\install-tailscale.ps1"');
+});
+
+test("T8c installer.nsi — installs the full staged package + a real uninstaller + ARP entry", () => {
+  const nsi = bytes(NSI).toString("utf8");
+  for (const line of [
+    'File "${HEM_SRC_DIR}\\hem-manager.exe"',
+    'File "${HEM_SRC_DIR}\\install-tailscale.ps1"',
+    'File "${HEM_SRC_DIR}\\README-WINDOWS-FA.txt"',
+    'File /r "${HEM_SRC_DIR}\\ui"',
+    'File /r "${HEM_SRC_DIR}\\installer"',
+    'File /r "${HEM_SRC_DIR}\\vendor"',
+  ]) {
+    expect(nsi).toContain(line);
+  }
+  expect(nsi).toContain('WriteUninstaller "$INSTDIR\\uninstall.exe"');
+  // The ARP key is built from ${APPNAMENOSS} ("HeadscaleEasyManager") — the
+  // Windows CI verifies the fully-expanded registry key at install time.
+  expect(nsi).toContain(
+    '!define ARPHKEY       "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\${APPNAMENOSS}"',
+  );
+  expect(nsi).toContain('"${ARPHKEY}"');
+  expect(nsi).toContain("EstimatedSize");
+  // Farsi-first wizard (RTL), English second — both NSIS official language files.
+  expect(nsi).toContain('!insertmacro MUI_LANGUAGE "Farsi"');
+  expect(nsi).toContain('!insertmacro MUI_LANGUAGE "English"');
+  // The wizard cannot be compiled with bare makensis (no defines) — the guard
+  // exists so a hand-run that silently misnames the output cannot happen.
+  expect(nsi).toContain("!ifndef HEM_SETUP_VERSION");
+});
+
+test("T8d build-installer.sh — exists, executable bit set, and mentions its prerequisites", () => {
+  const p = path.join(PKG, "build-installer.sh");
+  expect(fs.existsSync(p)).toBe(true);
+  const mode = fs.statSync(p).mode;
+  expect(mode & 0o111).not.toBe(0); // executable
+  const text = bytes(p).toString("utf8");
+  expect(text).toContain("HEM_SETUP_VERSION");
+  expect(text).toContain("HEM_OUTFILE");
+  expect(text).toContain("HEM_SRC_DIR");
+  expect(text).toContain("makensis");
+  expect(text).toContain("cygpath"); // Windows CI host needs native paths
+});
