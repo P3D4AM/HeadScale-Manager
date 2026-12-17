@@ -243,8 +243,13 @@ test("T8c installer.nsi — installs the full staged package + a real uninstalle
 test("T8d build-installer.sh — exists, executable bit set, and mentions its prerequisites", () => {
   const p = path.join(PKG, "build-installer.sh");
   expect(fs.existsSync(p)).toBe(true);
-  const mode = fs.statSync(p).mode;
-  expect(mode & 0o111).not.toBe(0); // executable
+  // The +x bit is committed in git (mode 100755). Windows checkouts cannot
+  // represent it on NTFS — there the bit is checked only through git itself
+  // (and the script is always invoked via `bash <script>` anyway).
+  if (process.platform !== "win32") {
+    const mode = fs.statSync(p).mode;
+    expect(mode & 0o111).not.toBe(0); // executable
+  }
   const text = bytes(p).toString("utf8");
   expect(text).toContain("HEM_SETUP_VERSION");
   expect(text).toContain("HEM_OUTFILE");
