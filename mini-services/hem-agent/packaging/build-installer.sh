@@ -16,7 +16,8 @@
 #                            stages it
 #     <version>            — e.g. 0.3.2-beta.7
 #
-# Prerequisite: makensis (NSIS 3.x) on PATH.
+# Prerequisite: makensis (NSIS 3.x) — on PATH (apt/choco) or in the standard
+#   Windows NSIS folders; this script finds it in both places.
 #   Debian/Ubuntu: apt-get install nsis     Chocolatey: choco install nsis
 #
 # The .nsi template (installer.nsi, next to this script) is compiled as-is
@@ -37,10 +38,30 @@ STAGE_DIR="$(cd -- "$1" && pwd)"
 OUT_FILE="$2"
 VERSION="$3"
 
-command -v makensis >/dev/null 2>&1 || {
-  echo "build-installer: makensis (NSIS 3.x) is required on PATH — Debian: apt-get install nsis; Chocolatey: choco install nsis" >&2
+# makensis resolves the .nsi's OutFile relative to the SCRIPT's directory,
+# not the cwd — a relative OUT_FILE would land in packaging/… and fail with
+# "Can't open output file". Absolutize it here (works for both hosts).
+OUT_DIR_ABS="$(mkdir -p -- "$(dirname -- "$OUT_FILE")" && cd -- "$(dirname -- "$OUT_FILE")" && pwd)" \
+  || { echo "build-installer: output directory cannot be created: $(dirname -- "$OUT_FILE")" >&2; exit 1; }
+OUT_FILE="$OUT_DIR_ABS/$(basename -- "$OUT_FILE")"
+
+# Locate makensis. On Debian/Ubuntu (apt-get install nsis) and on choco when
+# shims exist, it is on PATH. The official NSIS Windows installer (and choco's
+# nsis package — an installer-type package without shims) puts it in
+# "C:\Program Files (x86)\NSIS", which git-bash sees as /c/Program Files (x86)/NSIS.
+MAKENSIS=""
+if command -v makensis >/dev/null 2>&1; then
+  MAKENSIS="makensis"
+else
+  for cand in "/c/Program Files (x86)/NSIS/makensis.exe" "/c/Program Files/NSIS/makensis.exe"; do
+    if [ -x "$cand" ]; then MAKENSIS="$cand"; break; fi
+  done
+fi
+if [ -z "$MAKENSIS" ]; then
+  echo "build-installer: makensis (NSIS 3.x) not found — Debian: apt-get install nsis; Chocolatey: choco install nsis" >&2
+  echo "build-installer: looked on PATH and in the standard Windows NSIS folders (Program Files (x86)/NSIS, Program Files/NSIS)." >&2
   exit 1
-}
+fi
 [ -f "$SCRIPT_DIR/installer.nsi" ] || { echo "build-installer: installer.nsi not found next to this script" >&2; exit 1; }
 
 # The staged package must be complete — makensis would fail on a missing File
@@ -69,10 +90,9 @@ to_native_path() {
 }
 OUT_NATIVE="$(to_native_path "$OUT_FILE")"
 SRC_NATIVE="$(to_native_path "$STAGE_DIR")"
-mkdir -p "$(dirname -- "$OUT_FILE")"
 
 echo "build-installer: makensis — version $VERSION (winver4 $WINVER4), package: $STAGE_DIR"
-makensis \
+"$MAKENSIS" \
   -DHEM_SETUP_VERSION="$VERSION" \
   -DHEM_WINVER4="$WINVER4" \
   -DHEM_OUTFILE="$OUT_NATIVE" \
