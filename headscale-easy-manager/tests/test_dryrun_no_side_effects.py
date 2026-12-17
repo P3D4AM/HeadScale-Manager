@@ -45,11 +45,21 @@ def test_setup_no_file_creates_nothing(tmp_path, monkeypatch):
 
 
 def test_setup_with_file_still_works(tmp_path, monkeypatch):
-    """حالت عادی (نصب واقعی): فایل لاگ طبق قبل ساخته می‌شود — رگرسیون."""
+    """حالت عادی (نصب واقعی): فایل لاگ طبق قبل ساخته می‌شود — رگرسیون.
+
+    نکته: لاگر «hem» یک singleton است و تست‌های قبلیِ همین فرایند ممکن است
+    FileHandler (مثلاً جایگزین /tmp) رویش گذاشته باشند — برای ایزوله‌بودنِ
+    تست، هندلرهای موجود جدا می‌شوند (روی سیستم تست؛ بی‌اثر بر رفتار برنامه).
+    """
+    import logging
+
     monkeypatch.setattr(C, "LOG_DIR", str(tmp_path / "varlog" / "hem"))
     monkeypatch.setattr(C, "LOG_FILE", str(tmp_path / "varlog" / "hem" / "hem.log"))
     monkeypatch.setattr(C, "FALLBACK_LOG_FILE", str(tmp_path / "hem-fallback.log"))
     monkeypatch.setattr(hemlog, "_logger", None)
+    root = logging.getLogger("hem")
+    for handler in list(root.handlers):
+        root.removeHandler(handler)
 
     hemlog.setup(no_file=False)
     hemlog.get("x").warning("پیام آزمایشی")
