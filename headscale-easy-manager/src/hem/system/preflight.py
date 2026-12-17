@@ -102,34 +102,34 @@ def _read_os_release() -> dict:
 
 
 def _check_os() -> CheckItem:
-    """بررسی سیستم‌عامل — Ubuntu 22.04/24.04 پشتیبانی؛ Debian بهترین تلاش."""
+    """بررسی سیستم‌عامل — Ubuntu 22.04/24.04 و Debian 12/13 پشتیبانی رسمی؛ سایر نسخه‌های همین خانواده هشدار."""
     info = _read_os_release()
-    os_id = info.get("ID", "unknown")
+    os_id = info.get("ID", "unknown").lower()
     version = info.get("VERSION_ID", "")
     pretty = info.get("PRETTY_NAME", f"{os_id} {version}")
     item = CheckItem(
         "os", "سیستم‌عامل", "ok", how_checked=f"خواندن /etc/os-release → {pretty}"
     )
-    if os_id == C.SUPPORTED_OS_ID and version in C.SUPPORTED_OS_VERSIONS:
+    supported_versions = C.SUPPORTED_OS.get(os_id)
+    if supported_versions and version in supported_versions:
         item.message = f"{pretty} — پشتیبانی‌شده و آزموده‌شده."
         return item
-    if os_id in C.BEST_EFFORT_OS_IDS:
+    if supported_versions is not None:
+        distro = "Ubuntu" if os_id == "ubuntu" else "Debian"
         item.status = "warn"
-        item.message = f"{pretty} — بهترین تلاش (best-effort)."
-        item.problem = f"«{pretty}» جزو نسخه‌های رسمی آزموده‌شده نیست."
-        item.cause = "این ابزار برای Ubuntu Server 22.04/24.04 ساخته شده است."
-        item.fix = "ادامه ممکن است ولی سازگاری «آزمایش‌نشده» است؛ Ubuntu 24.04 LTS توصیه می‌شود."
-        return item
-    if os_id == C.SUPPORTED_OS_ID:
-        item.status = "warn"
-        item.message = f"{pretty} — نسخه Ubuntu خارج از لیست پشتیبانی."
-        item.problem = f"نسخه {version or 'نامشخص'} از Ubuntu جزو 22.04/24.04 نیست."
-        item.fix = "در صورت مشکل، به Ubuntu 22.04/24.04 LTS مهاجرت کنید."
+        item.message = f"{pretty} — نسخه {distro} خارج از لیست پشتیبانی."
+        item.problem = f"نسخه {version or 'نامشخص'} از {distro} جزو نسخه‌های رسمی آزموده‌شده نیست."
+        item.fix = (
+            "ادامه ممکن است ولی سازگاری «آزمایش‌نشده» تلقی می‌شود؛ "
+            "Ubuntu 22.04/24.04 LTS یا Debian 12/13 توصیه می‌شود."
+        )
+        if os_id == "debian" and version and version.split(".")[0].isdigit() and int(version.split(".")[0]) < 12:
+            item.cause = "Debian 11 (bullseye) با پایتون 3.9 عرضه می‌شود که از حداقل Python 3.10 کمتر است."
         return item
     item.status = "fail"
     item.problem = f"سیستم‌عامل «{pretty}» پشتیبانی نمی‌شود."
-    item.cause = "بسته‌های نصب (deb رسمی headscale و مخزن Caddy) فقط برای اوبونتو/دبیان آزموده شده‌اند."
-    item.fix = "از Ubuntu Server 22.04 یا 24.04 LTS (amd64/arm64) استفاده کنید."
+    item.cause = "بسته‌های نصب (deb رسمی headscale و مخزن Caddy) فقط برای Ubuntu/Debian آزموده شده‌اند."
+    item.fix = "از Ubuntu Server 22.04/24.04 LTS یا Debian 12/13 (amd64/arm64) استفاده کنید."
     return item
 
 
@@ -283,7 +283,7 @@ def _check_kernel() -> CheckItem:
     item.status = "warn"
     item.problem = f"هسته قدیمی است: {release}"
     item.cause = "Tailscale به قابلیت‌های هسته‌های جدیدتر وابسته است."
-    item.fix = "به هسته ۵.۱۰ یا جدیدتر ارتقا دهید (Ubuntu 22.04+ پیش‌فرض دارد)."
+    item.fix = "به هسته ۵.۱۰ یا جدیدتر ارتقا دهید (Ubuntu 22.04+ و Debian 12+ پیش‌فرض دارند)."
     return item
 
 
@@ -299,7 +299,7 @@ def _check_python() -> CheckItem:
     item.status = "fail"
     item.problem = f"پایتون {sys.version.split()[0]} قدیمی است."
     item.cause = "این ابزار حداقل Python 3.10 لازم دارد."
-    item.fix = "python3 جدیدتر نصب کنید (Ubuntu 22.04+ پیش‌فرض دارد)."
+    item.fix = "python3 جدیدتر نصب کنید (Ubuntu 22.04+ و Debian 12+ پیش‌فرض دارند)."
     return item
 
 

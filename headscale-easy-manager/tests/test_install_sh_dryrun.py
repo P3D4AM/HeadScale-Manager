@@ -95,6 +95,25 @@ def _assert_untouched(before: dict) -> None:
     assert not list(Path("/opt").glob("headscale-easy-manager*")), "dry-run نباید چیزی زیر /opt بسازد"
 
 
+# توزیع‌های رسمی — همان ترکیب‌های constants.py و install.sh (Task 29)
+_OFFICIAL_OS = {("ubuntu", "22.04"), ("ubuntu", "24.04"), ("debian", "12"), ("debian", "13")}
+
+
+def _host_os() -> tuple:
+    """ID و VERSION_ID واقعی میزبانِ اجرای تست (از /etc/os-release)."""
+    data = {}
+    try:
+        for line in Path("/etc/os-release").read_text(
+            encoding="utf-8", errors="replace"
+        ).splitlines():
+            if "=" in line:
+                key, value = line.split("=", 1)
+                data[key.strip()] = value.strip().strip('"')
+    except OSError:
+        pass
+    return data.get("ID", "").lower(), data.get("VERSION_ID", "")
+
+
 def test_dryrun_valid_config_runs_real_planning(tmp_path):
     """(الف) خروج ۰ + نشانگرهای واقعی برنامه‌ریزی/اعتبارسنجی — فقط خوش‌آمد کافی نیست."""
     repo = _tmp_repo(tmp_path)
@@ -113,6 +132,11 @@ def test_dryrun_valid_config_runs_real_planning(tmp_path):
     assert "بررسی پیش‌نیازها" in out, "گام preflight واقعاً اجرا نشد"
     assert "17 گام موفق" in out, "جمع‌بندی ۱۷گامی کامل نشد"
     assert "نشانگر [dry-run]" in out or "[dry-run]" in out, "نشانهٔ dry-run در خروجی نیست"
+    # Task 29 — گیت OS روی میزبان واقعی: توزیعِ رسمی (مثل دبیان ۱۳ همین
+    # محیط اجرای تست) باید «سازگار» اعلام شود، نه هشدار best-effort:
+    if _host_os() in _OFFICIAL_OS:
+        assert "سیستم‌عامل سازگار است" in out, "گیت OS توزیع رسمی را سازگار اعلام نکرد"
+        assert "پشتیبانی‌شده و آزموده‌شده" in out, "برچسب پشتیبانی رسمی در خروجی نیست"
     # خلاصهٔ صادقانهٔ پایان dry-run:
     assert "هیچ تغییری واقعاً اعمال نشد" in out
     # (د) بدون root: تست‌ها با کاربر جاری اجرا می‌شوند؛ پیام صادقانه باید دیده شود

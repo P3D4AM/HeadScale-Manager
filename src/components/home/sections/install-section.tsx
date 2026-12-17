@@ -39,7 +39,7 @@ const PREREQS = [
   {
     icon: MonitorSmartphone,
     title: 'سرور (VPS)',
-    body: 'Ubuntu Server 22.04 یا 24.04 LTS — amd64 (یا arm64) — حداقل ۱GB RAM و ۱۰GB فضای آزاد — با IP عمومی و پورت‌های آزاد 80/443.',
+    body: 'Ubuntu Server 22.04/24.04 LTS یا Debian 12/13 — amd64 (یا arm64) — حداقل ۱GB RAM و ۱۰GB فضای آزاد — با IP عمومی و پورت‌های آزاد 80/443.',
   },
   {
     icon: Globe,

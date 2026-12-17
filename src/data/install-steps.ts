@@ -28,7 +28,7 @@ export const INSTALL_STEPS: InstallStep[] = [
     order: 2,
     title: 'بررسی پیش‌نیازهای سرور',
     description:
-      'بررسی دسترسی مدیر (sudo)، سیستم‌عامل و معماری سرور (Ubuntu 22.04/24.04 — amd64/arm64).',
+      'بررسی دسترسی مدیر (sudo)، سیستم‌عامل و معماری سرور (Ubuntu 22.04/24.04 یا Debian 12/13 — amd64/arm64).',
     risk: 'safe',
   },
   {
@@ -83,7 +83,7 @@ export const INSTALL_STEPS: InstallStep[] = [
     key: 'packages',
     order: 9,
     title: 'نصب بسته‌های پایه',
-    description: 'نصب بسته‌های سیستمی لازم (مثل sqlite3 و curl) از مخزن رسمی اوبونتو.',
+    description: 'نصب بسته‌های سیستمی لازم (مثل sqlite3 و curl) از مخزن رسمی اوبونتو/دبیان.',
     risk: 'risky',
   },
   {

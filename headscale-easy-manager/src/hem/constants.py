@@ -61,9 +61,14 @@ PORT_HS_LISTEN = 8080
 MIN_DISK_GB = 10
 MIN_RAM_MB = 1024
 MIN_PYTHON = (3, 10)
-SUPPORTED_OS_ID = "ubuntu"
-SUPPORTED_OS_VERSIONS = ("22.04", "24.04")
-BEST_EFFORT_OS_IDS = ("debian",)
+# توزیع‌های پشتیبانی‌شدهٔ رسمی (FACTS §9): OS → نسخه‌های آزموده‌شده.
+# Ubuntu 22.04/24.04 LTS + Debian 12 (bookworm) / 13 (trixie) — هر دو amd64/arm64.
+# نسخه‌های دیگرِ همین دو خانواده = هشدار best-effort؛ هر سیستم‌عامل دیگر = fail.
+SUPPORTED_OS = {
+    "ubuntu": ("22.04", "24.04"),
+    "debian": ("12", "13"),
+}
+SUPPORTED_OS_IDS = tuple(SUPPORTED_OS)
 
 # --- APIهای تشخیص IP عمومی ---
 PUBLIC_IP_URLS = ("https://api.ipify.org", "https://api64.ipify.org")

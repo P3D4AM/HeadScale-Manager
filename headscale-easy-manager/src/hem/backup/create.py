@@ -119,7 +119,7 @@ def create_backup(output=None, dry_run: bool = False, ctx: BackupContext | None 
         "hem_version": __version__,
         "headscale_version": hs_installer.current_version() or "",
         "created_at": datetime.now(timezone.utc).isoformat(),
-        "ubuntu_version": _os_version(),
+        "os_pretty": _os_version(),  # کلید عمومی (نام/نسخهٔ سیستم‌عامل از /etc/os-release)
         "files": {},
         "caddy_block": False,
         "db_method": "",

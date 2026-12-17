@@ -4,7 +4,7 @@
 
 **A Windows desktop app + Persian web console for setting up and managing a private Headscale network — with a real SSH connection to your server, a staged installer, and a full management panel.**
 
-This project is built for anyone who owns a server (an Ubuntu VPS) and wants to set up and run their own private network with [Headscale](https://headscale.net) (the open-source, self-hosted control server of Tailscale) — without being a Linux expert: install from scratch, create users and connection keys, approve devices and routes, back up and upgrade — all from one Persian-language interface, with an honest explanation of every step and no fake demo data.
+This project is built for anyone who owns a server (an Ubuntu or Debian VPS) and wants to set up and run their own private network with [Headscale](https://headscale.net) (the open-source, self-hosted control server of Tailscale) — without being a Linux expert: install from scratch, create users and connection keys, approve devices and routes, back up and upgrade — all from one Persian-language interface, with an honest explanation of every step and no fake demo data.
 
 > Target version: **Headscale v0.29.5** — all technical facts are locked in [`headscale-easy-manager/docs/FACTS.md`](headscale-easy-manager/docs/FACTS.md). Changelog: [`headscale-easy-manager/CHANGELOG.md`](headscale-easy-manager/CHANGELOG.md).
 
@@ -23,7 +23,7 @@ This project is built for anyone who owns a server (an Ubuntu VPS) and wants to 
 ## Architecture (short)
 
 ```
-Your Windows PC                            Your server (Ubuntu VPS)
+Your Windows PC                            Your server (Ubuntu/Debian VPS)
 ┌───────────────────────────┐              ┌───────────────────────────┐
 │  hem-agent.exe            │  SSH (ssh2)  │  install.sh + hsctl       │
 │  ├─ REST + socket.io      │ ═══════════► │  ├─ headscale 0.29.5      │

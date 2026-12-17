@@ -73,7 +73,7 @@ def restore_backup(path, yes: bool = False, dry_run: bool = False,
     print(f"  تاریخ ساخت:      {manifest.get('created_at', '—')}")
     print(f"  نسخه headscale:  {manifest.get('headscale_version') or '—'}")
     print(f"  نسخه ابزار:      {manifest.get('hem_version', '—')}")
-    print(f"  سیستم‌عامل منبع: {manifest.get('ubuntu_version', '—')}")
+    print(f"  سیستم‌عامل منبع: {manifest.get('os_pretty') or manifest.get('ubuntu_version', '—')}")
 
     current = hs_installer.current_version()
     backup_ver = manifest.get("headscale_version") or ""

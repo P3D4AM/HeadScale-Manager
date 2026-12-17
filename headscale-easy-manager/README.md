@@ -13,7 +13,7 @@ This product is built for people who want to run their own private network with 
 | Component | Where the code lives | What it does |
 |---|---|---|
 | **Windows app** (exe) | `mini-services/hem-agent/` in the dev environment | The local agent + Persian web UI; manages the server over **real SSH** |
-| **Server installer** | this repo (`install.sh` + `src/hem/`) | Installs from scratch to a working server on Ubuntu — the single source of installation truth (the GUI runs exactly this) |
+| **Server installer** | this repo (`install.sh` + `src/hem/`) | Installs from scratch to a working server on Ubuntu/Debian — the single source of installation truth (the GUI runs exactly this) |
 | **CLI manager** (`hsctl`) | this repo | Day-to-day management on the server itself |
 | **Persian docs** | `docs/fa/` (17 chapters) | Beginner-friendly tutorial; readable in the CLI (`hsctl learn`), inside the Windows app, and right here |
 
@@ -21,7 +21,7 @@ This product is built for people who want to run their own private network with 
 
 ## What does it do for you?
 
-- ✅ **Install with a few clicks or one command:** from a bare Ubuntu VPS to a working Headscale server with valid HTTPS
+- ✅ **Install with a few clicks or one command:** from a bare Ubuntu/Debian VPS to a working Headscale server with valid HTTPS
 - ✅ **A Windows app with a Persian UI:** real SSH connection (host-key fingerprint/TOFU), a 5-step install wizard, user/device/key/route/policy/config management, backup and upgrade — all with honest results
 - ✅ **Pre-flight checks:** OS, architecture, disk, RAM, occupied ports, existing services
 - ✅ **Respects an existing server:** a pre-installed Caddy/Headscale is detected; a backup is taken before any change
@@ -33,12 +33,12 @@ This product is built for people who want to run their own private network with 
 
 | Item | Details |
 |---|---|
-| Server (VPS) | Ubuntu Server 22.04 or 24.04 LTS — amd64/arm64 — at least 1GB RAM and 10GB free disk — a public IP |
+| Server (VPS) | Ubuntu Server 22.04/24.04 LTS or Debian 12/13 — amd64/arm64 — at least 1GB RAM and 10GB free disk — a public IP |
 | Domain | one subdomain (e.g. `headscale.example.com`) with DNS access (an A record pointing to the server IP) |
 | Access | an SSH login with a sudo-capable user |
 | Clients | the official Tailscale app (Android/iOS/Windows/macOS/Linux — free) |
 
-> Ubuntu 22.04 is officially supported; Debian 12+ works with an "untested" warning.
+> Ubuntu 22.04/24.04 and Debian 12/13 are officially supported (amd64/arm64). Other versions of these two families run with an honest "untested" warning; any other OS is rejected. (Debian 11 ships Python 3.9, below the required Python 3.10.)
 
 ## Quick start — five paths
 
@@ -155,7 +155,7 @@ make test      # pytest
 make lint      # ruff
 ```
 
-> **Testing scope, stated honestly:** real integration tests (a full install on a VPS, systemd, UFW, real certificate issuance, real client connections) must run on a **dedicated Ubuntu 22.04/24.04 test server**. The Windows exe is cross-compiled; in the build environment, "the Linux binary of the same source" is verified live (on every run of `packaging/build-windows.sh`), and testing on Windows itself must be repeated at the first opportunity.
+> **Testing scope, stated honestly:** real integration tests (a full install on a VPS, systemd, UFW, real certificate issuance, real client connections) must run on a **dedicated Ubuntu 22.04/24.04 or Debian 12/13 test server**. The Windows exe is cross-compiled; in the build environment, "the Linux binary of the same source" is verified live (on every run of `packaging/build-windows.sh`), and testing on Windows itself must be repeated at the first opportunity.
 
 ## Pushing the repo to Git
 

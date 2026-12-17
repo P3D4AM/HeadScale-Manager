@@ -5,7 +5,7 @@
 ## ۱. نسخه‌ها و دانلود
 
 - نسخه پایدار هدف: **v0.29.5**
-- URL دانلود بسته Ubuntu amd64:
+- URL دانلود بستهٔ amd64 (بستهٔ .deb رسمی — سازگار با Ubuntu/Debian):
   `https://github.com/juanfont/headscale/releases/download/v0.29.5/headscale_0.29.5_linux_amd64.deb`
 - SHA-256 فایل بالا (راستی‌آزمایی‌شده از فایل رسمی `checksums.txt` و صفحه انتشار):
   `9e8ec12a65229435863a2cdf5082853c282808e845efd3a1f0b0c02b8f84d723`
@@ -282,7 +282,7 @@ ufw --force enable
 - لاگ: `/var/log/hem/hem.log`
 - مارکر بلوک Caddy: `# BEGIN headscale-easy-manager` تا `# END headscale-easy-manager`
 - نسخه فعلی ابزار: `0.1.0`
-- حداقل پیش‌نیاز سرور: Ubuntu 22.04+/24.04 amd64، ۱GB RAM، ۱۰GB فضای آزاد، دسترسی sudo، پورت‌های آزاد 80/443 (و 3478/udp در صورت DERP)
+- حداقل پیش‌نیاز سرور: Ubuntu 22.04/24.04 یا Debian 12/13 — amd64/arm64، ۱GB RAM، ۱۰GB فضای آزاد، دسترسی sudo، پورت‌های آزاد 80/443 (و 3478/udp در صورت DERP). نسخه‌های دیگرِ همین دو خانواده با هشدار «آزمایش‌نشده» ادامه می‌دهند؛ هر سیستم‌عامل دیگر رد می‌شود.
 - حداقل Python: 3.10 (استفاده فقط از stdlib + PyYAML)
 
 ## ۱۰. کدهای خروج hsctl

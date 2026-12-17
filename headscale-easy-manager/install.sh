@@ -29,9 +29,9 @@ PRODUCT_DIR_NAME="headscale-easy-manager"
 DEFAULT_INSTALL_DIR="/opt/headscale-easy-manager"
 CLI_NAME="hsctl"
 MIN_DISK_MB=10240          # حداقل ۱۰ گیگابایت فضای آزاد
-SUPPORTED_OS_ID="ubuntu"
-SUPPORTED_OS_VERSIONS=("22.04" "24.04")
-BEST_EFFORT_OS_IDS=("ubuntu" "debian")   # تلاش ادامه با هشدار (بدون ادعای پشتیبانی)
+# OS → نسخه‌های رسمی آزموده‌شده (هماهنگ با src/hem/constants.py و FACTS §9)
+SUPPORTED_OS_ENTRIES=("ubuntu:22.04" "ubuntu:24.04" "debian:12" "debian:13")
+BEST_EFFORT_OS_IDS=("ubuntu" "debian")   # نسخه‌های خارج از لیستِ همین خانواده‌ها — ادامه با هشدار (بدون ادعای پشتیبانی)
 
 BOLD=$'\033[1m'; GREEN=$'\033[32m'; YELLOW=$'\033[33m'; RED=$'\033[31m'; CYAN=$'\033[36m'; RESET=$'\033[0m'
 
@@ -81,7 +81,7 @@ fi
 
 # --- ۲) بررسی سیستم‌عامل ----------------------------------------------------
 if [[ ! -r /etc/os-release ]]; then
-    die "فایل /etc/os-release قابل خواندن نیست؛ سیستم‌عامل قابل تشخیص نیست. این نصب‌کننده برای Ubuntu Server 22.04/24.04 است."
+    die "فایل /etc/os-release قابل خواندن نیست؛ سیستم‌عامل قابل تشخیص نیست. این نصب‌کننده برای Ubuntu 22.04/24.04 و Debian 12/13 است."
 fi
 # shellcheck disable=SC1091
 . /etc/os-release
@@ -97,18 +97,21 @@ if [[ "$ARCH" != "x86_64" && "$ARCH" != "aarch64" ]]; then
 fi
 
 OS_OK=0
-if [[ "$OS_ID" == "$SUPPORTED_OS_ID" ]]; then
-    for v in "${SUPPORTED_OS_VERSIONS[@]}"; do
-        [[ "$OS_VERSION" == "$v" ]] && OS_OK=1
-    done
-fi
+for entry in "${SUPPORTED_OS_ENTRIES[@]}"; do
+    entry_id="${entry%%:*}"
+    entry_ver="${entry##*:}"
+    if [[ "$OS_ID" == "$entry_id" && "$OS_VERSION" == "$entry_ver" ]]; then
+        OS_OK=1
+        break
+    fi
+done
 if [[ $OS_OK -eq 1 ]]; then
-    ok "سیستم‌عامل سازگار است (Ubuntu ${OS_VERSION} — پشتیبانی‌شده و آزموده‌شده)."
-elif [[ " ${BEST_EFFORT_IDS[*]:-${BEST_EFFORT_OS_IDS[*]}} " == *" $OS_ID "* ]]; then
+    ok "سیستم‌عامل سازگار است (${PRETTY_NAME:-$OS_ID $OS_VERSION} — پشتیبانی‌شده و آزموده‌شده)."
+elif [[ " ${BEST_EFFORT_OS_IDS[*]} " == *" $OS_ID "* ]]; then
     warn "سیستم‌عامل «${PRETTY_NAME:-$OS_ID $OS_VERSION}» جزو نسخه‌های رسمی آزموده‌شده نیست."
-    warn "نصب ادامه می‌یابد اما سازگاری «آزمایش‌نشده» تلقی می‌شود. (Ubuntu 22.04/24.04 توصیه می‌شود.)"
+    warn "نصب ادامه می‌یابد اما سازگاری «آزمایش‌نشده» تلقی می‌شود. (Ubuntu 22.04/24.04 و Debian 12/13 توصیه می‌شود.)"
 else
-    die "سیستم‌عامل «${OS_ID}» پشتیبانی نمی‌شود. از Ubuntu Server 22.04 یا 24.04 LTS (amd64) استفاده کنید."
+    die "سیستم‌عامل «${OS_ID}» پشتیبانی نمی‌شود. از Ubuntu Server 22.04/24.04 LTS یا Debian 12/13 (amd64/arm64) استفاده کنید."
 fi
 
 # --- ۳) بررسی فضای دیسک -----------------------------------------------------
@@ -141,7 +144,7 @@ fi
 
 PY_MAJOR="$(python3 -c 'import sys;print(f"{sys.version_info[0]}{sys.version_info[1]}")' 2>/dev/null || echo 0)"
 if (( PY_MAJOR < 310 )); then
-    die "نسخه پایتون ${PY_MAJOR:0:1}.${PY_MAJOR:1:1} قدیمی است؛ حداقل Python 3.10 لازم است (Ubuntu 22.04+ به‌صورت پیش‌فرض دارد)."
+    die "نسخه پایتون ${PY_MAJOR:0:1}.${PY_MAJOR:1:1} قدیمی است؛ حداقل Python 3.10 لازم است (Ubuntu 22.04+ و Debian 12+ به‌صورت پیش‌فرض دارند)."
 fi
 ok "پایتون ۳ آماده است ($(python3 --version))."
 
