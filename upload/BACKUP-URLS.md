@@ -133,3 +133,11 @@ de9eb726d8d11ef8be6ae48fcac1207f6a86cfb28d856edf210a3bf7e6bbf924  headscale-easy
   - بستهٔ ویندوزی (شامل Tailscale MSI رسمی 1.104.2 برای نصب آفلاین): `HeadscaleEasyManager-v0.3.2-beta.5-win64.zip` — sha256 = `2c26e8b85a92caf6165cdc2b21e32f79e7e98ca55f0f4a27b06950c8d26bc5c4`
   - نشانی: https://github.com/P3D4AM/HeadScale-Manager/releases/tag/v0.3.2-beta.5
 - کامیت: 5a68b0e (از develop؛ remote main دست‌نخورده: 7318212)
+
+## Release v0.3.2-beta.6 (2026-12-17) — دبیان رسمی + گزارش صادقانهٔ پایان نصب + معرفی انگلیسی مخزن
+
+- **پشتیبان بادوام اصلی: GitHub Release v0.3.2-beta.6** (هر ۴ دارایی پس از آپلود دوباره دانلود و sha256 بایت‌به‌بایت تطبیق شد):
+  - بستهٔ سرور: `headscale-easy-manager-v0.3.2-beta.6.tar.gz` — sha256 = `4a7cef4985fb569a13704e04ce3c3afba20c3b6822785bd2dec1859c82883e53`
+  - بستهٔ ویندوزی (شامل Tailscale MSI رسمی 1.104.2 برای نصب آفلاین): `HeadscaleEasyManager-v0.3.2-beta.6-win64.zip` — sha256 = `9f63be826e9787c36c744f3598c0183deb9df4e0c0a3ff99cec4ca40fcac83fa`
+  - نشانی: https://github.com/P3D4AM/HeadScale-Manager/releases/tag/v0.3.2-beta.6
+- کامیت: c12c194 (از develop؛ remote main دست‌نخورده: 7318212). عیب‌یابی قبل از انتشار: شکست CI در 49d63d2 (هر دو job) ریشه‌یابی شد — فایل یتیم `discover.ts` حذف شد (88ab5eb) و همهٔ گیت‌ها دوباره سبز شدند.
