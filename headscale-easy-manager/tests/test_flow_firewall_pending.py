@@ -30,7 +30,7 @@ _GOOD_CONF = """\
 domain: flow.example.com
 magic_dns_base: ts.flow.example.com
 headscale_version: "0.29.5"
-caddy_mode: reuse
+caddy_mode: {caddy_mode}
 embedded_derp: {derp}
 firewall_policy: {policy}
 ssh_port: "22"
@@ -145,11 +145,20 @@ def flow_env(tmp_path, monkeypatch):
     monkeypatch.setattr(fw, "ufw_status", lambda: "inactive")
     monkeypatch.setattr(fw, "_snapshot_text", lambda: ("Status: inactive", ""))
 
+    build_counter = {"n": 0}  # هر build یک شناسهٔ یکتا می‌گیرد (حتی با پارامترهای مشابه)
+
     def build(policy="ufw", derp=True, facts=None, https_ok=True, dns_ok=True,
-              dry_run=False, risky_ss="", local_ok=True):
-        conf = tmp_path / f"conf-{policy}-{derp}-{dns_ok}-{https_ok}-{local_ok}.yaml"
+              dry_run=False, risky_ss="", local_ok=True, caddy_mode="reuse",
+              service_ok=True):
+        build_counter["n"] += 1
+        tag = f"{policy}-{derp}-{dns_ok}-{https_ok}-{local_ok}-{caddy_mode}-{build_counter['n']}"
+        # state مستقل برای هر build — اجرای دوم نباید حالت resumeی اجرای اول را ببیند
+        monkeypatch.setattr(C, "STATE_FILE", str(tmp_path / f"state-{tag}.json"))
+        monkeypatch.setattr(C, "ANSWERS_FILE", str(tmp_path / f"answers-{tag}.yaml"))
+        conf = tmp_path / f"conf-{tag}.yaml"
         conf.write_text(
-            _GOOD_CONF.format(derp="true" if derp else "false", policy=policy),
+            _GOOD_CONF.format(derp="true" if derp else "false", policy=policy,
+                               caddy_mode=caddy_mode),
             encoding="utf-8",
         )
         monkeypatch.setattr(
@@ -171,6 +180,10 @@ def flow_env(tmp_path, monkeypatch):
             if url.startswith("http://127.0.0.1"):
                 return (local_ok, "" if local_ok else "local timeout")
             return (https_ok, "" if https_ok else "timeout")
+
+        if not service_ok:
+            monkeypatch.setattr(services, "service_active", lambda unit: False)
+            monkeypatch.setattr(services, "wait_healthy", lambda unit, timeout=90: False)
 
         monkeypatch.setattr(flowmod, "_probe_http", fake_probe)
         f = flowmod.InstallFlow(
@@ -235,13 +248,14 @@ def test_no_full_success_with_unverified_derp_port(flow_env, capsys):
     assert f.state.data["final_status"] == "pending_verification"
 
 
-def test_full_success_allowed_when_all_needed_ports_verified(flow_env, capsys):
-    """بدون DERP، پروب بیرونی HTTPS همهٔ پورت‌های لازم (SSH/80/443) را واقعاً
-    تأیید کرده → full_success مجاز است (تأیید واقعی، نه ادعا)."""
+def test_https_ok_with_foreign_firewall_is_never_full_success(flow_env, capsys):
+    """ممیزی بتا.۸ (رفع full_success کاذب): پروب موفق HTTPS فقط همان مسیر و
+    پورت را تأیید می‌کند — وقتی فایروال خارجی است و وضعیت پورت‌های لازم
+    نامشخص است، حتی بدون DERP هم full_success اعلام نمی‌شود."""
     build = flow_env
     f = build(policy="ufw", derp=False, facts=_facts_restrictive(), https_ok=True)
     f.run()
-    assert f.state.data["final_status"] == "full_success"
+    assert f.state.data["final_status"] == "pending_verification"
 
 
 def test_ufw_managed_success_is_full_success(flow_env, capsys):
@@ -257,13 +271,15 @@ def test_ufw_managed_success_is_full_success(flow_env, capsys):
 
 
 def test_unmanaged_policy_not_full_success(flow_env, capsys):
-    """سیاست unmanaged: حتی با فایروال باز، ادعای full_success نمی‌آید مگر
-    پورت‌ها واقعاً از بیرون تأیید شده باشند (پروب HTTPS بدون DERP)."""
+    """سیاست unmanaged: هیچ بررسی فایروالی انجام نشده → وضعیت همهٔ پورت‌ها
+    unknown → هرگز full_success؛ با و بدون DERP."""
     build = flow_env
     f = build(policy="unmanaged", derp=True, facts=_facts_clean(), https_ok=True)
     f.run()
-    # 3478 تأییدنشده است → pending_verification
     assert f.state.data["final_status"] == "pending_verification"
+    f2 = build(policy="unmanaged", derp=False, facts=_facts_clean(), https_ok=True)
+    f2.run()
+    assert f2.state.data["final_status"] == "pending_verification"
     # هیچ فرمان فایروالی اجرا نشد
     assert not any(c[0] == "ufw" for c in f._executed)
 
@@ -298,8 +314,81 @@ def test_report_md_contains_firewall_section(flow_env, capsys, tmp_path):
     assert "## فایروال" in text
     assert "سیاست انتخابی: ufw" in text
     assert "nftables/iptables" in text  # نوع فایروال شناسایی‌شده
-    assert "22/tcp: تأییدنشده — بررسی دستی لازم" in text
+    assert "22/tcp: نامشخص — بررسی دستی لازم" in text
     assert "اقدام‌های باقی‌مانده (مدیر سرور)" in text
     assert "فعال‌بودن سرویس روی پورت به معنی بازبودن آن از اینترنت نیست" in text
     # گام ۱۳ در گزارش «اقدام پس از نصب» است نه ok/شکست
     assert "انجام شد؛ اقدام پس از نصب باقی مانده" in text
+
+
+# ═══════════ ماتریس کامل وضعیت نهایی (مرحله ۶ ممیزی بتا.۸) ═══════════
+
+_UFW_VERBOSE_ONLY_SSH = """\
+Status: active
+Default: deny (incoming), allow (outgoing), disabled (routed)
+
+To                         Action      From
+--                         ------      ----
+22/tcp                     ALLOW IN    Anywhere
+22/tcp (v6)                ALLOW IN    Anywhere (v6)
+"""
+
+_UFW_VERBOSE_ALL_ALLOWED = _UFW_VERBOSE_ONLY_SSH + (
+    "80,443/tcp                 ALLOW IN    Anywhere\n"
+    "80,443/tcp (v6)            ALLOW IN    Anywhere (v6)\n"
+)
+
+
+def _ufw_facts(text):
+    return fw.FirewallFacts(ufw="active", ufw_ruleset=fw.parse_ufw_status_verbose(text))
+
+
+def test_final_state_matrix(flow_env, capsys):
+    """هر ترکیب Caddy × سیاست فایروال × DERP × DNS/سلامت — نتیجهٔ دقیق و صادقانه.
+
+    full_success فقط وقتی همهٔ بررسی‌های الزامیِ همین پیکربندی پاس شده و وضعیت
+    فایروال کاملاً انجام‌شده است (managed یا keep با همهٔ پورت‌های مجازِ شناخته‌شده).
+    اقدام دستی/پورت نامشخص → هرگز full_success؛ مسیر بدون HTTPS هم از همان
+    منطق فایروال عبور می‌کند (باگ قدیمی: skip حالت بدون توجه به فایروال بود).
+    """
+    cases = [
+        # (اسم، پارامترها، وضعیت انتظاری)
+        # ── Caddy فعال (HTTPS) ──
+        ("https+unmanaged+derp",   dict(policy="unmanaged", derp=True,  facts=None,                  https_ok=True),  "pending_verification"),
+        ("https+unmanaged+nod",    dict(policy="unmanaged", derp=False, facts=None,                  https_ok=True),  "pending_verification"),
+        ("https+keep-restr",       dict(policy="keep",      derp=False, facts=_facts_restrictive(),   https_ok=True),  "pending_verification"),
+        ("https+keep-clean",       dict(policy="keep",      derp=False, facts=_facts_clean(),         https_ok=True),  "full_success"),
+        ("https+keep-ufw-ok",      dict(policy="keep",      derp=False, facts=_ufw_facts(_UFW_VERBOSE_ALL_ALLOWED), https_ok=True), "full_success"),
+        ("https+keep-ufw-deny443", dict(policy="keep",      derp=False, facts=_ufw_facts(_UFW_VERBOSE_ONLY_SSH),  https_ok=True), "pending_verification"),
+        ("https+managed",          dict(policy="ufw",       derp=True,  facts=_facts_clean(),         https_ok=True),  "full_success"),
+        ("https+managed+dns-bad",  dict(policy="ufw",       derp=True,  facts=_facts_clean(),         https_ok=True, dns_ok=False), "pending_verification"),
+        ("https+managed+https-bad", dict(policy="ufw",     derp=True,  facts=_facts_clean(),         https_ok=False), "pending_verification"),
+        ("https+managed+local-bad", dict(policy="ufw",      derp=True,  facts=_facts_clean(),         https_ok=True, local_ok=False), "service_not_ready"),
+        # ── Caddy خاموش (بدون HTTPS) — همان منطق فایروال (رفع باگ skip) ──
+        ("skip+unmanaged",        dict(policy="unmanaged", derp=False, facts=None,                caddy_mode="skip"), "pending_verification"),
+        ("skip+keep-restr",        dict(policy="keep",      derp=False, facts=_facts_restrictive(), caddy_mode="skip"), "pending_verification"),
+        ("skip+keep-clean",        dict(policy="keep",      derp=False, facts=_facts_clean(),       caddy_mode="skip"), "verified"),
+        ("skip+managed",           dict(policy="ufw",       derp=False, facts=_facts_clean(),       caddy_mode="skip"), "verified"),
+        ("skip+local-health-bad",  dict(policy="ufw",       derp=False, facts=_facts_clean(),       caddy_mode="skip", local_ok=False), "service_not_ready"),
+    ]
+    for name, params, expected in cases:
+        f = flow_env(**params)
+        f.run()
+        got = f.state.data.get("final_status")
+        assert got == expected, (
+            f"سناریو «{name}»: انتظار {expected}، دریافت {got}\n"
+            f"fw-ports: {f.state.data.get('firewall', {}).get('ports')}\n"
+            f"health: {f.state.data.get('health')}"
+        )
+
+
+def test_dns_and_firewall_reasons_independent_in_skip_mode(flow_env, capsys):
+    """بدون HTTPS هم علت‌های DNS و فایروال مستقل و هم‌زمان گزارش می‌شوند."""
+    build = flow_env
+    f = build(policy="unmanaged", derp=False, facts=None, dns_ok=False,
+              caddy_mode="skip")
+    f.run()
+    out = capsys.readouterr().out
+    assert f.state.data["final_status"] == "pending_verification"
+    assert "رکورد DNS دامنه" in out            # علت DNS
+    assert "مدیریت فایروال به مدیر سرور واگذار" in out  # علت فایروال (مستقل)

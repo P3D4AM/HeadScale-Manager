@@ -763,12 +763,18 @@ class InstallFlow:
         ans = self.answers
         policy = ans.effective_firewall_policy
         ssh_port = ans.ssh_port or firewall.detect_ssh_port()
+        # پورت‌های لازم از پیکربندی واقعی (ممیزی بتا.۸): Caddy فعال → 80/443؛
+        # skip → پورت Listen واقعی headscale؛ 3478/udp فقط با DERP تعبیه‌شده.
+        fw_kwargs = dict(
+            caddy_active=ans.use_https,
+            listen_port=C.PORT_HS_LISTEN,
+        )
         if policy == "unmanaged":
             # سیاست C: هیچ تغییری — اما تشخیص/گزارش صادقانه انجام می‌شود
             result = firewall.configure_firewall(
                 ssh_port, ans.embedded_derp, policy="unmanaged",
                 dry_run=self.dry_run, state=self.state.data,
-                simulate_installed=self.sim_installed,
+                simulate_installed=self.sim_installed, **fw_kwargs,
             )
             detected = result.managed_by
             msg = f"مدیریت فایروال با شماست (تشخیص: {detected}); نیازها در گزارش نصب"
@@ -780,7 +786,7 @@ class InstallFlow:
             result = firewall.configure_firewall(
                 ssh_port, ans.embedded_derp, policy="keep",
                 dry_run=self.dry_run, state=self.state.data,
-                simulate_installed=self.sim_installed,
+                simulate_installed=self.sim_installed, **fw_kwargs,
             )
             if result.pending_action:
                 raise PendingActionError(
@@ -792,9 +798,14 @@ class InstallFlow:
         result = firewall.configure_firewall(
             ssh_port, ans.embedded_derp, policy="ufw",
             dry_run=self.dry_run, state=self.state.data,
-            simulate_installed=self.sim_installed,
+            simulate_installed=self.sim_installed, **fw_kwargs,
         )
         if result.outcome == "managed":
+            if result.rules_failed:
+                # موفقیت کاذب ممنوع: بعضی قواعد شکست خوردند → اقدام پس از نصب
+                raise PendingActionError(
+                    result.pending_reasons[0] if result.pending_reasons else "قاعده‌ای ایجاد نشد"
+                )
             return "قواعد: " + "، ".join(result.rules_added) if result.rules_added else "قواعد از قبل کامل بود."
         # preserved — فایروال خارجی/تحلیل‌نشده: نصب ادامه می‌یابد؛ اقدام دستی ثبت شد
         raise PendingActionError(result.pending_reasons[0] if result.pending_reasons else "اقدام دستی فایروال")
@@ -897,17 +908,31 @@ class InstallFlow:
         return "بررسی‌های سلامت ثبت شد (نتیجهٔ نهایی در جمع‌بندی)."
 
     def _final_install_state(self) -> str:
-        """محاسبهٔ وضعیت نهایی صادقانه از دادهٔ ثبت‌شدهٔ گام‌ها (اصلاح ۴.۴ + فایروال).
+        """محاسبهٔ وضعیت نهایی صادقانه از شواهد واقعی گام‌ها (ممیزی بتا.۸).
 
-        قواعد:
-          * full_success فقط با: سرویس فعال + سلامت محلی ۲۰۰ + بازبودن مطمئن
-            پورت‌های لازم (مدیریت با ابزار یا تأیید بیرونی) + DNS درست.
-          * فایروال مدیریت‌نشده/تأییدنشده → هرگز full_success (حتی اگر سرویس بالا
-            باشد)؛ حداکثر pending_verification با ذکر علت مستقل (DNS و فایروال
-            ممکن است همزمان نیازمند اقدام باشند).
-          * DNS ناهمخوان/ردشده → حداکثر pending_verification (بیرونی تأییدنشده).
-          * سرویس غیرفعال یا سلامت محلی ناموفق → service_not_ready.
-          * شکست هر گام → partial_failure (در run تشخیص داده می‌شود).
+        تعریف وضعیت‌ها (قرارداد نصب):
+          * full_success      → همهٔ بررسی‌های الزامی این پیکربندی با شواهد معتبر
+                                پاس شده‌اند: سرویس فعال + سلامت محلی + DNS درست +
+                                (در حالت HTTPS) پروب بیرونی پاس + وضعیت فایروال
+                                «کاملاً انجام‌شده» (بدون اقدام دستی باقی‌مانده و
+                                همهٔ پورت‌های لازمِ این پیکربندی در فایروال محلی
+                                با قاعدهٔ معتبرِ مجاز شناخته شده‌اند).
+          * verified          → چک‌های محلی/سلامت سرویس طبق قرارداد تأیید شده‌اند؛
+                                بدون ادعای تأیید مواردی که بررسی نشده‌اند (حالت
+                                بدون HTTPS، حداکثر همین است).
+          * pending_verification → نصب انجام شده اما تأیید بیرونی یا یک بررسی
+                                ضروری باقی مانده (DNS/گواهی/پورت‌های فایروال).
+          * service_not_ready → سرویس یا سلامت محلی آماده نیست.
+          * partial_failure   → گامی واقعاً شکست خورده (در run تشخیص داده می‌شود).
+
+        اصول ممیزی:
+          * پاسخ موفق HTTPS فقط «همان مسیر و پورت» را تأیید می‌کند — ملاک
+            full_success برای فایروال، «همهٔ پورت‌های لازم با وضعیت معتبر» است،
+            نه یک پروبِ موفق.
+          * وضعیت UFW (فایروال محلی) و فایروال بیرونی مفاهیم جدا هستند؛ مجازبودن
+            محلی ≠ دسترسی واقعی از اینترنت (لایه‌های VPS/NAT/SG جداگانه‌اند).
+          * مسیر بدون HTTPS هم دقیقاً از همین منطق فایروال عبور می‌کند (قبلاً
+            نادیده گرفته می‌شد).
         """
         h = self.state.data.get("health") or {}
         service_ok = bool(h.get("service_active"))
@@ -915,27 +940,32 @@ class InstallFlow:
         https_checked = bool(h.get("use_https"))
         https_ok = bool(h.get("https_ok"))
         dns_ok = self.state.data.get("dns_ok") is True
+
+        # ۱) سرویس/سلامت محلی — بدون این‌ها بقیه معنا ندارد
         if not service_ok or not local_ok:
             return "service_not_ready"
+        # ۲) بررسی‌های الزامیِ بیرونی این پیکربندی
         if https_checked and not https_ok:
-            return "pending_verification"
+            return "pending_verification"   # علت: DNS/گواهی/پروب HTTPS
         if not dns_ok:
-            return "pending_verification"
-        # فایروال: پورت‌ها «باز مطمئن» هستند؟ (مدیریت با ابزار یا تحلیل با
-        # اطمینان بالا). اگر نه، پروب بیرونی HTTPS فقط 80/443 را تأیید می‌کند؛
-        # 3478/udp (DERP) همچنان تأییدنشده است — ادعای کامل نمی‌کنیم.
+            return "pending_verification"   # علت: DNS
+        # ۳) فایروال — همان منطق در هر دو حالت با/بدون HTTPS:
+        #    اقدام دستی باقی‌مانده، قاعدهٔ شکست‌خورده یا پورت با وضعیت نامشخص/
+        #    مسدودِ محلی → «بررسی ضروری باقی‌مانده» است و full_success را رد می‌کند.
         fw = self.state.data.get("firewall") or {}
-        ports_open = bool(fw.get("ports_open"))
-        derp_active = bool(self.answers and self.answers.embedded_derp and self.answers.use_https)
-        if ports_open:
-            return "full_success" if (https_checked and https_ok) else "verified"
-        if https_checked and https_ok and not derp_active:
-            # همهٔ پورت‌های لازم این پیکربندی (SSH/80/443) به‌صورت واقعی تأیید شدند
+        ports = fw.get("ports") or {}
+        if fw.get("pending_action") or fw.get("rules_failed"):
+            return "pending_verification"   # علت: فایروال (مستقل از DNS/TLS)
+        if ports:
+            bad = [p for p, s in ports.items() if s not in ("allowed-by-hem", "allowed-local")]
+            if bad:
+                return "pending_verification"   # علت: پورت‌های مسدود/نامشخص
+        # ۴) همهٔ بررسی‌های الزامی این پیکربندی پاس شد:
+        #    حالت HTTPS → پروب بیرونی هم پاس بوده → full_success؛
+        #    حالت بدون HTTPS → حداکثر ادعا «verified» است (بیرونی اصلاً بررسی
+        #    نشده — ادعای بیش از این صادقانه نیست).
+        if https_checked and https_ok:
             return "full_success"
-        if https_checked and https_ok and derp_active:
-            return "pending_verification"  # 3478/udp تأییدنشده — صادقانه
-        # حالت بدون HTTPS: همهٔ چک‌های الزامیِ این پیکربندی پاس شده است؛
-        # وضعیت فایروال (در صورت اقدام دستی) در گزارش نصب و جمع‌بندی ذکر می‌شود.
         return "verified"
 
     def _step_report(self, step: Step) -> str:
@@ -968,6 +998,7 @@ class InstallFlow:
                 lines.append(f"- {STEP_TITLES[s]}: {status_fa}")
         # وضعیت فایروال — نوع، سیاست، پورت‌ها و اقدامات باقی‌مانده (بازطراحی فایروال).
         # صادقانه: فعال‌بودن سرویس روی پورت ≠ بازبودن پورت از اینترنت.
+        h = self.state.data.get("health") or {}
         fw = self.state.data.get("firewall") or {}
         if fw:
             detected = fw.get("detected") or {}
@@ -995,15 +1026,23 @@ class InstallFlow:
                     f"- زنجیره‌های Tailscale دیده شد (دست‌نخورده): {', '.join(detected['tailscale_chains'])}"
                 )
             lines.append(f"- زمان بررسی: {fw.get('checked_at', '—')}")
-            lines.append("- پورت‌ها:")
+            lines.append("- پورت‌ها (وضعیت در «فایروال محلی» — دسترسی واقعی از اینترنت لایهٔ جداگانه است):")
             for port, pstatus in (fw.get("ports") or {}).items():
                 pstatus_fa = {
-                    "allowed-by-hem": "مجاز (قاعدهٔ خود ابزار)",
-                    "open-by-analysis": "باز (بر اساس تحلیل قواعد ورودی)",
-                    "unknown": "تأییدنشده — بررسی دستی لازم",
-                    "unverified": "تأییدنشده (مدیریت فایروال با مدیر سرور)",
+                    "allowed-by-hem": "مجاز (قاعدهٔ تأییدشدهٔ خود ابزار)",
+                    "allowed-local": "مجاز (قاعده/پیش‌فرض موجود فایروال محلی)",
+                    "blocked-local": "مسدود در فایروال محلی",
+                    "unknown": "نامشخص — بررسی دستی لازم",
                 }.get(pstatus, pstatus)
                 lines.append(f"  - {port}: {pstatus_fa}")
+            # تأیید بیرونی واقعی (از گام سلامت) — جدا از وضعیت محلی
+            ext = []
+            if h.get("use_https") and h.get("https_ok"):
+                ext = ["80/tcp و 443/tcp (پروب بیرونی HTTPS)"]
+            if ext:
+                lines.append("- تأیید بیرونی واقعی: " + "؛ ".join(ext))
+            else:
+                lines.append("- تأیید بیرونی واقعی: — (هیچ پورت از بیرون تأیید نشده است)")
             actions = fw.get("actions") or []
             if actions:
                 lines.append("- اقدام‌های انجام‌شدهٔ ابزار: " + "؛ ".join(actions))
@@ -1014,7 +1053,9 @@ class InstallFlow:
                 for instr in fw.get("manual_instructions") or []:
                     lines.append(f"  - {instr}")
             lines.append(
-                "- نکتهٔ امنیتی: فعال‌بودن سرویس روی پورت به معنی بازبودن آن از اینترنت نیست."
+                "- نکتهٔ امنیتی: فعال‌بودن سرویس روی پورت به معنی بازبودن آن از اینترنت نیست؛ "
+                "و مجازبودن در فایروال محلی هم به معنی دسترسی واقعی از اینترنت نیست "
+                "(فایروال ارائه‌دهندهٔ VPS/NAT/Security Group جداگانه باید بررسی شود)."
             )
         # وضعیت نهایی + نتیجهٔ تک‌تک چک‌ها (اصلاح ۴.۴) — همان وضعیتی که
         # جمع‌بندی کنسول نیز اعلام می‌کند؛ هرگز «موفق» نوشته نمی‌شود مگر واقعاً باشد.

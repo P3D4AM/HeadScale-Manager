@@ -323,14 +323,16 @@ def test_policy_keep_restrictive_reports_without_touching(tmp_path, monkeypatch)
     assert r.port_status["3478/udp"] == "unknown"
 
 
-def test_policy_keep_open_reports_ports_open_by_analysis(tmp_path, monkeypatch):
+def test_policy_keep_open_reports_allowed_local_not_open(tmp_path, monkeypatch):
+    """سیاست keep بدون فایروال محدودکننده → «allowed-local» (ادعای محلی) —
+    هرگز واژهٔ open/verified برای چیزی که از بیرون بررسی نشده استفاده نمی‌شود."""
     commands, mutating = _setup(monkeypatch, tmp_path)
     _set_facts(monkeypatch)
     r = firewall.configure_firewall(22, derper_enabled=False, policy="keep",
                                     dry_run=False, state={})
-    assert r.pending_action is False and r.ports_open is True
-    assert r.port_status["443/tcp"] == "open-by-analysis"
-    assert commands == []
+    assert r.pending_action is False and r.ports_all_allowed is True
+    assert r.port_status["443/tcp"] == "allowed-local"
+    assert commands == []  # تحلیل با فرمان فقط-خواندنیِ ماک‌شده انجام شد؛ تغییری نه
 
 
 # ═══════════ سیاست C: unmanaged ═══════════
@@ -343,11 +345,11 @@ def test_policy_unmanaged_never_touches_never_claims(tmp_path, monkeypatch):
     r = firewall.configure_firewall(22, derper_enabled=True, policy="unmanaged",
                                     dry_run=False, state={})
     assert r.outcome == "unmanaged" and r.pending_action is True
-    assert r.ports_open is False
+    assert r.ports_all_allowed is False
     assert commands == []
-    assert set(r.port_status.values()) == {"unverified"}
-    assert r.port_status == {"22/tcp": "unverified", "80/tcp": "unverified",
-                              "443/tcp": "unverified", "3478/udp": "unverified"}
+    # بدون بررسی، هیچ ادعایی — همهٔ پورت‌ها «نامشخص»
+    assert r.port_status == {"22/tcp": "unknown", "80/tcp": "unknown",
+                              "443/tcp": "unknown", "3478/udp": "unknown"}
 
 
 # ═══════════ dry-run: بدون هیچ عارضه‌ای ═══════════
@@ -471,3 +473,161 @@ def test_ssh_port_unknown_defers_with_instructions(tmp_path, monkeypatch):
                                     dry_run=False, state={})
     assert r.pending_action is True and r.ports_open is False
     assert not any(c[:2] == ["ufw", "allow"] for c, dr in commands if not dr)
+
+
+# ═══════════ ممیزی بتا.۸: شکست قاعده، تعارض، keep با UFW فعال، پورت‌های واقعی ═══════════
+
+_UFW_DENY_DEFAULT = """\
+Status: active
+Logging: on (low)
+Default: deny (incoming), allow (outgoing), disabled (routed)
+New profiles: skip
+
+To                         Action      From
+--                         ------      ----
+22/tcp                     ALLOW IN    Anywhere
+22/tcp (v6)                ALLOW IN    Anywhere (v6)
+"""
+
+
+def _ufw_active_facts(text):
+    facts = firewall.FirewallFacts(
+        ufw="active", nft_seen=False, input_policy_v4="unknown",
+        ufw_ruleset=firewall.parse_ufw_status_verbose(text),
+    )
+    return facts
+
+
+def test_rule_failure_is_tracked_per_port(tmp_path, monkeypatch, capsys):
+    """شکست یک «ufw allow» نادیده گرفته نمی‌شود: همان پورت unknown می‌ماند،
+    عملیات «managed با اقدام باقی‌مانده» است و هرگز موفقیت کامل گزارش نمی‌شود."""
+    commands, mutating = _setup(monkeypatch, tmp_path, ufw_installed=True,
+                                ufw_status_text="Status: active\n")
+
+    def fake_run(cmd, check=True, timeout=None, dry_run=False, env=None, **kw):
+        commands.append((list(cmd), dry_run))
+        from hem.core.exec import ExecResult
+        if cmd[:2] == ["ufw", "allow"] and "443/tcp" in cmd:
+            raise firewall.HemExecError(ExecResult(1, "", "rule failed", list(cmd)))
+        if cmd[:3] == ["ufw", "status", "verbose"]:
+            return ExecResult(0, "Status: active\nDefault: deny (incoming)\n", "", list(cmd))
+        if cmd[:2] == ["ss", "-tulpn"]:
+            return ExecResult(0, _SS_CLEAN, "", list(cmd))
+        return ExecResult(0, "Rule added\n", "", list(cmd))
+
+    monkeypatch.setattr(firewall, "run", fake_run)
+    facts = _ufw_active_facts(_UFW_DENY_DEFAULT)
+    monkeypatch.setattr(firewall, "inspect_firewall", lambda: facts)
+    state = {}
+    r = firewall.configure_firewall(22, derper_enabled=False, policy="ufw",
+                                    dry_run=False, state=state)
+    assert r.outcome == "managed"
+    assert r.pending_action is True          # قاعدهٔ شکست‌خورده → اقدام باقی‌مانده
+    assert r.rules_failed == ["443/tcp"]
+    assert r.rules_added == ["22/tcp", "80/tcp"]
+    assert r.port_status == {"22/tcp": "allowed-by-hem", "80/tcp": "allowed-by-hem",
+                              "443/tcp": "unknown"}
+    assert r.ports_all_allowed is False
+    # rollback فقط قواعدِ واقعاً ایجادشده را برمی‌گرداند (443 در آن نیست)
+    removed = firewall.rollback_rules(state, dry_run=False)
+    assert removed == 2
+    assert state.get("firewall_rules_added") == ["22/tcp", "80/tcp"]
+
+
+def test_conflicting_preexisting_deny_is_not_claimed_allowed(tmp_path, monkeypatch, capsys):
+    """قاعدهٔ DENY موجودِ مدیر سرور + allow ما → ترتیب ارزیابی تضمینی نیست؛
+    آن پورت «مجاز» اعلام نمی‌شود و قاعدهٔ موجود حذف نمی‌شود."""
+    text = _UFW_DENY_DEFAULT + "443/tcp                    DENY IN     Anywhere\n"
+    commands, mutating = _setup(monkeypatch, tmp_path, ufw_installed=True,
+                                ufw_status_text="Status: active\n")
+
+    def fake_run(cmd, check=True, timeout=None, dry_run=False, env=None, **kw):
+        commands.append((list(cmd), dry_run))
+        from hem.core.exec import ExecResult
+        if cmd[:3] == ["ufw", "status", "verbose"]:
+            return ExecResult(0, "Status: active\nDefault: deny (incoming)\n", "", list(cmd))
+        if cmd[:2] == ["ss", "-tulpn"]:
+            return ExecResult(0, _SS_CLEAN, "", list(cmd))
+        return ExecResult(0, "Rule added\n", "", list(cmd))
+
+    monkeypatch.setattr(firewall, "run", fake_run)
+    facts = _ufw_active_facts(text)
+    monkeypatch.setattr(firewall, "inspect_firewall", lambda: facts)
+    r = firewall.configure_firewall(22, derper_enabled=False, policy="ufw",
+                                    dry_run=False, state={})
+    assert "443/tcp" in r.rules_added          # قاعدهٔ allow ساخته شد…
+    assert r.port_status["443/tcp"] == "unknown"  # …اما ادعای مجاز نمی‌کنیم
+    assert r.pending_action is True
+    assert any("443" in reason for reason in r.pending_reasons)
+    # هیچ قاعدهٔ موجود حذف نشد
+    assert not any(c[:2] == ["ufw", "delete"] for c, dr in commands)
+
+
+def test_keep_with_ufw_active_analyzes_real_rules(tmp_path, monkeypatch):
+    """سیاست keep با UFW فعال: قواعد واقعی تحلیل می‌شود؛ بدون قاعده برای پورت
+    لازم (policy deny) → unknown/blocked؛ «UFW فعال» یعنی «همه‌چیز باز» نیست."""
+    commands, mutating = _setup(monkeypatch, tmp_path)
+    facts = _ufw_active_facts(_UFW_DENY_DEFAULT)  # فقط SSH مجاز است
+    monkeypatch.setattr(firewall, "inspect_firewall", lambda: facts)
+    r = firewall.configure_firewall(22, derper_enabled=False, policy="keep",
+                                    dry_run=False, state={})
+    assert r.outcome == "preserved" and r.pending_action is True
+    assert mutating() == []  # سیاست keep: هیچ تغییری
+    assert r.port_status["22/tcp"] == "allowed-local"
+    assert r.port_status["80/tcp"] == "blocked-local"   # policy deny بدون قاعده
+    assert r.port_status["443/tcp"] == "blocked-local"
+    assert r.ports_all_allowed is False
+
+
+def test_keep_with_ufw_active_all_allowed(tmp_path, monkeypatch):
+    text = _UFW_DENY_DEFAULT + (
+        "80,443/tcp                 ALLOW IN    Anywhere\n"
+        "80,443/tcp (v6)            ALLOW IN    Anywhere (v6)\n"
+    )
+    commands, mutating = _setup(monkeypatch, tmp_path)
+    facts = _ufw_active_facts(text)
+    monkeypatch.setattr(firewall, "inspect_firewall", lambda: facts)
+    r = firewall.configure_firewall(22, derper_enabled=False, policy="keep",
+                                    dry_run=False, state={})
+    assert r.pending_action is False
+    assert all(s == "allowed-local" for s in r.port_status.values())
+    assert r.ports_all_allowed is True
+    assert mutating() == []
+
+
+def test_needed_ports_follow_caddy_skip(tmp_path, monkeypatch, capsys):
+    """caddy_active=False → به‌جای 80/443، پورت Listen واقعی headscale لازم است؛
+    پورت غیرضروری در قواعد باز نمی‌شود."""
+    commands, mutating = _setup(monkeypatch, tmp_path)
+    _set_facts(monkeypatch)
+    state = {}
+    r = firewall.configure_firewall(22, derper_enabled=False, policy="ufw",
+                                    dry_run=True, state=state,
+                                    simulate_installed={"ufw"},
+                                    caddy_active=False, listen_port=8080)
+    allows = [c for c, dr in commands if c[:2] == ["ufw", "allow"]]
+    specs = [a[2] for a in allows]
+    assert "8080/tcp" in specs
+    assert "80/tcp" not in specs and "443/tcp" not in specs
+    assert r.needed_ports(22, False, caddy_active=False, listen_port=8080) == \
+        ["22/tcp", "8080/tcp"]
+
+
+def test_needed_ports_with_derp_and_https(tmp_path, monkeypatch):
+    """Caddy فعال + DERP فعال → SSH، 80، 443 و 3478/udp (پیکربندی کامل)."""
+    res = firewall.FirewallStepResult()
+    assert res.needed_ports(22, True, caddy_active=True) == \
+        ["22/tcp", "80/tcp", "443/tcp", "3478/udp"]
+    assert res.needed_ports(None, False, caddy_active=True) == ["80/tcp", "443/tcp"]
+
+
+def test_unmanaged_with_no_firewall_still_pending(tmp_path, monkeypatch):
+    """سیاست unmanaged حتی بدون هیچ فایروال: پورت‌ها unknown و اقدام ثبت
+    می‌شود (هیچ بررسی‌ای انجام نشده — ادعایی نمی‌کنیم)."""
+    commands, mutating = _setup(monkeypatch, tmp_path)
+    _set_facts(monkeypatch)
+    r = firewall.configure_firewall(22, derper_enabled=False, policy="unmanaged",
+                                    dry_run=False, state={})
+    assert r.pending_action is True
+    assert set(r.port_status.values()) == {"unknown"}
+    assert mutating() == []

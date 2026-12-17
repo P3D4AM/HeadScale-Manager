@@ -205,10 +205,13 @@ def test_tailscale_chains_reported():
     assert d.facts.tailscale_chains
 
 
-def test_ufw_active_is_our_manager():
+def test_ufw_active_without_ruleset_is_conservative():
+    """UFW فعال اما ruleset قابل تحلیل نیست (فقط ufw status بدون verbose معتبر)
+    → محافظه‌کارانه: محدودکننده فرض + اطمینان پایین — هرگز «باز» اعلام نمی‌شود."""
     d = fw.classify_firewall(_facts(ufw="active"))
     assert d.managed_by == "ufw"
-    assert d.restrictive is False
+    assert d.restrictive is True   # بدون تحلیل قواعد، ادعای «باز» نمی‌کنیم
+    assert d.confidence == "low"
 
 
 def test_firewalld_active_is_foreign_conservative():
@@ -246,3 +249,148 @@ def test_mixed_policies_count_as_restrictive():
 def test_ipv6_drop_counts():
     d = fw.classify_firewall(_facts(input_policy_v6="drop"))
     assert d.restrictive is True
+
+
+# ═══════════════ تحلیل قواعد واقعی UFW (ممیزی بتا.۸) ═══════════════
+
+# UFW فعال با Default deny + قواعد Allow مشخص (فرمت واقعی «ufw status verbose»)
+UFW_DEFAULT_DENY_WITH_ALLOWS = """\
+Status: active
+Logging: on (low)
+Default: deny (incoming), allow (outgoing), disabled (routed)
+New profiles: skip
+
+To                         Action      From
+--                         ------      ----
+22/tcp                     ALLOW IN    Anywhere
+80,443/tcp                 ALLOW IN    Anywhere
+3478/udp                   ALLOW IN    Anywhere
+22/tcp (v6)                ALLOW IN    Anywhere (v6)
+80,443/tcp (v6)            ALLOW IN    Anywhere (v6)
+3478/udp (v6)              ALLOW IN    Anywhere (v6)
+"""
+
+# UFW فعال با Default allow و بدون قاعدهٔ محدودکننده (غیرمحدودکننده)
+UFW_DEFAULT_ALLOW = """\
+Status: active
+Logging: on (low)
+Default: allow (incoming), allow (outgoing), disabled (routed)
+New profiles: skip
+
+To                         Action      From
+--                         ------      ----
+"""
+
+# قواعد متعارض: DENY قبل از ALLOW روی همان پورت + نبودِ v6 برای 443
+UFW_CONFLICTING = """\
+Status: active
+Logging: on (low)
+Default: deny (incoming), allow (outgoing), disabled (routed)
+New profiles: skip
+
+To                         Action      From
+--                         ------      ----
+443/tcp                    DENY IN     Anywhere
+443/tcp                    ALLOW IN    Anywhere
+80/tcp                     ALLOW IN    Anywhere
+80/tcp (v6)                ALLOW IN    Anywhere (v6)
+"""
+
+
+def _ufw_facts(text):
+    return fw.FirewallFacts(ufw="active",
+                            ufw_ruleset=fw.parse_ufw_status_verbose(text))
+
+
+def test_ufw_parse_default_and_rules():
+    rs = fw.parse_ufw_status_verbose(UFW_DEFAULT_DENY_WITH_ALLOWS)
+    assert rs.parsed and not rs.unparsed_rules
+    assert rs.default_incoming == "deny"
+    assert len(rs.rules) == 6
+    v6_rules = [r for r in rs.rules if r.v6]
+    assert len(v6_rules) == 3
+
+
+def test_ufw_active_default_deny_is_restrictive():
+    """«UFW فعال» به‌تنهایی «باز» نیست — Default deny یعنی محدودکننده."""
+    d = fw.classify_firewall(_ufw_facts(UFW_DEFAULT_DENY_WITH_ALLOWS))
+    assert d.managed_by == "ufw"
+    assert d.restrictive is True
+    assert d.confidence == "high"
+
+
+def test_ufw_active_default_allow_not_restrictive_but_tracked():
+    d = fw.classify_firewall(_ufw_facts(UFW_DEFAULT_ALLOW))
+    assert d.managed_by == "ufw" and d.restrictive is False
+
+
+def test_ufw_active_unparsable_is_conservative():
+    text = "Status: active\nDefault: garbled ???\n\nTo   Action  From\n--   ------  ----\n"
+    d = fw.classify_firewall(_ufw_facts(text))
+    assert d.restrictive is True and d.confidence == "low"
+
+
+def test_ufw_port_status_allow_rule_and_default():
+    """پورت با قاعدهٔ Allow → مجاز؛ بدون قاعده → policy پیش‌فرض (deny)."""
+    rs = fw.parse_ufw_status_verbose(UFW_DEFAULT_DENY_WITH_ALLOWS)
+    assert rs.combined_port_status(22, "tcp") == "allowed"
+    assert rs.combined_port_status(8080, "tcp") == "blocked"  # policy deny + بدون قاعده
+    assert rs.combined_port_status(3478, "udp") == "allowed"
+
+
+def test_ufw_port_status_first_match_wins():
+    """نخستین تطبیق برنده است: DENY قبل از ALLOW → مسدود."""
+    rs = fw.parse_ufw_status_verbose(UFW_CONFLICTING)
+    assert rs.combined_port_status(443, "tcp") == "blocked"
+    assert rs.combined_port_status(80, "tcp") == "allowed"
+
+
+def test_ufw_port_status_v6_missing_blocks_the_port():
+    """تفاوت v4/v6: قاعدهٔ v4 هست ولی v6 نه (و پیش‌فرض deny) → آن خانواده مسدود
+    است؛ ادعای «مجاز» برای کل پورت نمی‌کنیم → blocked."""
+    rs2 = fw.parse_ufw_status_verbose(UFW_DEFAULT_DENY_WITH_ALLOWS.replace(
+        "22/tcp (v6)                ALLOW IN    Anywhere (v6)\n", ""))
+    assert rs2.combined_port_status(22, "tcp") == "blocked"
+
+
+def test_ufw_port_status_v6_unknown_default_is_unknown():
+    """پیش‌فرض نامشخص + نبود قاعده → unknown (نه مجاز، نه مسدود)."""
+    text = "Status: active\nDefault: deny (incoming), allow (outgoing)\n\nTo  Action  From\n--  ------  ----\n"
+    text = text.replace("Default: deny (incoming)", "Default: strange (incoming)")
+    rs = fw.parse_ufw_status_verbose(text)
+    assert rs.default_incoming == "unknown"
+    assert rs.combined_port_status(8080, "tcp") == "unknown"
+
+
+def test_ufw_port_status_limit_counts_as_allowed():
+    text = UFW_DEFAULT_DENY_WITH_ALLOWS.replace(
+        "22/tcp                     ALLOW IN    Anywhere",
+        "22/tcp                     LIMIT IN    Anywhere")
+    rs = fw.parse_ufw_status_verbose(text)
+    assert rs.combined_port_status(22, "tcp") == "allowed"
+
+
+def test_ufw_port_status_unparsed_rule_makes_all_unknown():
+    text = UFW_DEFAULT_DENY_WITH_ALLOWS + "Apache Full                ALLOW IN    Anywhere\n"
+    rs = fw.parse_ufw_status_verbose(text)
+    assert rs.unparsed_rules is True
+    assert rs.combined_port_status(22, "tcp") == "unknown"
+    assert rs.combined_port_status(8080, "tcp") == "unknown"
+
+
+def test_ufw_explicit_block_detection():
+    rs = fw.parse_ufw_status_verbose(UFW_CONFLICTING)
+    assert rs.explicit_block_on(443, "tcp") is True
+    assert rs.explicit_block_on(80, "tcp") is False
+
+
+def test_ufw_spec_matches_shapes():
+    assert fw._ufw_spec_matches("22/tcp", 22, "tcp")
+    assert fw._ufw_spec_matches("22", 22, "tcp")            # بدون proto = هر دو
+    assert fw._ufw_spec_matches("22", 22, "udp")
+    assert not fw._ufw_spec_matches("22/tcp", 22, "udp")
+    assert fw._ufw_spec_matches("80,443/tcp", 443, "tcp")   # چندپورتی
+    assert fw._ufw_spec_matches("3000:3010/tcp", 3005, "tcp")  # بازه
+    assert not fw._ufw_spec_matches("8000:8010/tcp", 8080, "tcp")
+    assert fw._ufw_spec_matches("Anywhere", 9999, "tcp")    # همهٔ پورت‌ها
+    assert not fw._ufw_spec_matches("3000:3010/tcp", 22, "tcp")

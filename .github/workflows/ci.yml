@@ -82,7 +82,9 @@ jobs:
             test/security-auth.test.ts \
             test/desktop-launch.test.ts \
             test/ps1-encoding.test.ts \
-            test/packaged.test.ts
+            test/packaged.test.ts \
+            test/jobstream-parser.test.ts \
+            test/version-consistency.test.ts
 
       - name: Typecheck (hem-agent)
         working-directory: mini-services/hem-agent
@@ -571,7 +573,9 @@ jobs:
             test/security-auth.test.ts \
             test/desktop-launch.test.ts \
             test/ps1-encoding.test.ts \
-            test/packaged.test.ts
+            test/packaged.test.ts \
+            test/jobstream-parser.test.ts \
+            test/version-consistency.test.ts
 
       - name: Release tarball (clean gates + allowlist + self-inspection)
         run: bash scripts/release.sh
@@ -617,3 +621,104 @@ jobs:
             mini-services/hem-agent/packaging/dist/*.sha256
           if-no-files-found: error
           retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # Debian 12 job (beta.8 firewall audit) — the audit's real-world target:
+  # run the installer logic inside a clean debian:12 container. Proves:
+  #   * OS/version detection on the real target distro (nftables-era Debian)
+  #   * the full python suite (incl. firewall fixtures) on Debian 12's
+  #     python 3.11
+  #   * a REAL dry-run with a valid config: all 17 steps, exit 0
+  #   * the dry-run side-effect guarantee: /opt, /etc/hem, /usr/local/bin,
+  #     /var/backups, /var/log/hem and /tmp HEM files stay untouched
+  # No destructive testing on any real/production firewall happens here —
+  # only read-only inspection and the dry-run simulation.
+  # ---------------------------------------------------------------------------
+  debian12:
+    name: "Debian 12 - container checks (real dry-run + no-change proof)"
+    runs-on: ubuntu-latest
+    container:
+      image: debian:12
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install python deps (python3.11, yaml, pytest)
+        run: |
+          set -euo pipefail
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends \
+            python3 python3-yaml python3-pytest git ca-certificates iproute2 procps >/dev/null
+          python3 --version
+
+      - name: OS detection — Debian 12 must be detected as officially supported
+        working-directory: headscale-easy-manager
+        run: |
+          set -euo pipefail
+          python3 - << 'PY'
+          import sys
+          sys.path.insert(0, "src")
+          from hem import constants as C
+          from hem.system import preflight
+          import inspect
+          # سیستم‌عاملِ در حال اجرای این جاب واقعاً debian 12 است
+          with open("/etc/os-release", encoding="utf-8") as f:
+              osr = dict(
+                  line.split("=", 1)[0] + "=" + line.split("=", 1)[1].strip().strip('"')
+                  for line in f.read().splitlines() if "=" in line
+              )
+          assert osr.get("ID", "").lower() == "debian", osr
+          assert osr.get("VERSION_ID", "").split(".")[0] == "12", osr
+          assert "12" in C.SUPPORTED_OS["debian"], C.SUPPORTED_OS
+          src = inspect.getsource(preflight.run_preflight)
+          print("container OS:", osr["PRETTY_NAME"], "— SUPPORTED (target distro)")
+          PY
+
+      - name: Full python test suite on real Debian 12
+        working-directory: headscale-easy-manager
+        run: |
+          set -euo pipefail
+          python3 -m pytest tests/ -q --tb=short
+
+      - name: Real dry-run — all 17 steps + zero system changes
+        working-directory: headscale-easy-manager
+        run: |
+          set -euo pipefail
+          cat > /tmp/hem-dryrun.conf << 'CONF'
+          domain: dryrun-debian12.example.com
+          magic_dns_base: ts.dryrun-debian12.example.com
+          headscale_version: "0.29.5"
+          caddy_mode: install
+          embedded_derp: true
+          firewall_policy: ufw
+          ssh_port: "22"
+          first_user: admin
+          acme_email: ""
+          CONF
+          # پیش از اجرا: عکس‌وضعیت مسیرهای محافظت‌شده (ممیزی بتا.۸ — Dry-run
+          # باید واقعاً بدون تغییر باشد؛ حتی فایل لاگ هم نباید ساخته شود)
+          GUARDED="/opt/headscale-easy-manager /usr/local/bin/hsctl /etc/hem /etc/headscale /var/backups/hem /var/log/hem /tmp/hem.log /tmp/hem-firewall"
+          for p in $GUARDED; do
+            if [ -e "$p" ]; then echo "EXISTS $p"; else echo "ABSENT $p"; fi
+          done > /tmp/hem-paths-before.txt
+          cat /tmp/hem-paths-before.txt
+
+          bash install.sh --dry-run --config /tmp/hem-dryrun.conf --non-interactive --yes \
+            > /tmp/hem-dryrun.log 2>&1
+          cat /tmp/hem-dryrun.log
+
+          # ۱) شبیه‌سازی کامل و موفق
+          grep -q "شبیه‌سازی کامل نصب تا انتها انجام شد" /tmp/hem-dryrun.log
+          # ۲) هر ۱۷ گام واقعاً اجرا شدند (شمارهٔ گام‌ها، فارسی از راست)
+          STEPS=$(grep -oE 'گام [0-9]+/17' /tmp/hem-dryrun.log | sort -u | wc -l)
+          echo "distinct steps: $STEPS"
+          [ "$STEPS" -eq 17 ]
+          # ۳) هیچ مسیر محافظت‌شده‌ای تغییر نکرد
+          for p in $GUARDED; do
+            if [ -e "$p" ]; then NOW="EXISTS"; else NOW="ABSENT"; fi
+            BEFORE=$(grep -m1 " $p\$" /tmp/hem-paths-before.txt | cut -d' ' -f1)
+            echo "$p: before=$BEFORE now=$NOW"
+            [ "$BEFORE" = "$NOW" ]
+          done
+          echo "dry-run no-change proof OK"

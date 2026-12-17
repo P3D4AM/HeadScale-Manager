@@ -3,7 +3,10 @@
 // in the real output the Step/title/result words are Persian (matched literally by STEP_LINE_RE):
 //   [~] Step N/total — title            ← step started
 //   [✓] Step N/total — title — result   ← ok
-//   [!] Step N/total — title — result   ← needs action
+//   [!] Step N/total — title — result   ← needs action (flow stops)
+//   [⏳] Step N/total — title — result   ← pending action (firewall redesign:
+//                                          the install CONTINUES; a manual
+//                                          action remains after install)
 //   [✗] Step N/total — title — result   ← failed (numbers are ASCII; icons may be colored on a tty → ANSI-strip before parsing)
 
 import type { JobManager } from "./events";
@@ -24,7 +27,7 @@ const RISKY_TITLES = new Set([
   "دانلود و نصب نسخه جدید",
 ]);
 
-const STEP_LINE_RE = /^\[([~✓!✗])\]\s*گام\s+(\d+)\/(\d+)\s*—\s*(.+)$/;
+const STEP_LINE_RE = /^\[([~✓!✗\u23F3])\]\s*گام\s+(\d+)\/(\d+)\s*—\s*(.+)$/;
 
 /** Parse one output line into a step — null means the line is not a step line */
 export function parseStepLine(rawLine: string): ParsedInstallStep | null {
@@ -45,7 +48,15 @@ export function parseStepLine(rawLine: string): ParsedInstallStep | null {
     }
   }
   const status: ParsedInstallStep["status"] =
-    icon === "~" ? "running" : icon === "✓" ? "ok" : icon === "!" ? "needs_action" : "failed";
+    icon === "~"
+      ? "running"
+      : icon === "✓"
+        ? "ok"
+        : icon === "⏳"
+          ? "pending_action"
+          : icon === "!"
+            ? "needs_action"
+            : "failed";
   return {
     stage,
     total,

@@ -51,6 +51,12 @@ _GUARDED_PATHS = (
     # حتی ایجاد پوشهٔ backups/firewall هم «تغییر سیستم» است.
     Path("/var/backups/hem"),
     Path("/var/backups/hem/firewall"),
+    # ممیزی بتا.۸ (مرحله چهارم): Dry-run حتی فایل/پوشهٔ «لاگ» هم نباید بسازد؛
+    # لاگ‌های موجود کاربر هم نباید تغییر کنند.
+    Path("/var/log/hem"),
+    Path("/var/log/hem/hem.log"),
+    Path("/tmp/hem.log"),
+    Path("/tmp/hem-firewall"),
 )
 
 

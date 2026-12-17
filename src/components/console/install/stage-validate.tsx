@@ -13,6 +13,7 @@ import {
   CircleAlert,
   CircleCheck,
   CircleX,
+  Clock,
   FileCode2,
   Flame,
   Loader2,
@@ -344,6 +345,7 @@ export function StageValidate({
 
 function PlanSummary({ steps }: { steps: PlanStep[] }) {
   const ok = steps.filter((s) => s.status === 'ok').length
+  const pending = steps.filter((s) => s.status === 'pending_action').length
   const warn = steps.filter((s) => s.status === 'needs_action').length
   const bad = steps.filter((s) => s.status === 'failed').length
   return (
@@ -351,6 +353,11 @@ function PlanSummary({ steps }: { steps: PlanStep[] }) {
       <Badge className="rounded-full bg-emerald-500/15 text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300">
         {ok.toLocaleString('fa-IR')} ✓ موفق
       </Badge>
+      {pending > 0 && (
+        <Badge className="rounded-full bg-sky-500/15 text-sky-700 hover:bg-sky-500/15 dark:text-sky-300">
+          {pending.toLocaleString('fa-IR')} ⏳ اقدام پس از نصب
+        </Badge>
+      )}
       {warn > 0 && (
         <Badge className="rounded-full bg-amber-500/15 text-amber-700 hover:bg-amber-500/15 dark:text-amber-300">
           {warn.toLocaleString('fa-IR')} ⚠ نیازمند توجه
@@ -370,6 +377,9 @@ function StepRow({ step }: { step: PlanStep }) {
   const icon =
     step.status === 'ok' ? (
       <CircleCheck className="size-5 text-emerald-600 dark:text-emerald-400" aria-hidden />
+    ) : step.status === 'pending_action' ? (
+      // اقدام پس از نصب: گام انجام شد اما کاری برای مدیر مانده — نه شکست، نه موفقیت کامل
+      <Clock className="size-5 text-sky-600 dark:text-sky-400" aria-hidden />
     ) : step.status === 'needs_action' ? (
       <CircleAlert className="size-5 text-amber-600 dark:text-amber-400" aria-hidden />
     ) : step.status === 'failed' ? (
@@ -384,7 +394,9 @@ function StepRow({ step }: { step: PlanStep }) {
         step.risk === 'risky'
           ? step.status === 'needs_action'
             ? 'border-amber-500/50 bg-amber-500/[0.07]'
-            : 'border-amber-500/30 bg-amber-500/[0.04]'
+            : step.status === 'pending_action'
+              ? 'border-sky-500/50 bg-sky-500/[0.06]'
+              : 'border-amber-500/30 bg-amber-500/[0.04]'
           : 'border-border/60 bg-card/50'
       )}
     >
@@ -402,9 +414,15 @@ function StepRow({ step }: { step: PlanStep }) {
           )}
         </p>
         {step.detail && (
-          <p className="mt-0.5 break-words text-[12px] leading-6 text-muted-foreground">
-            {step.detail}
-          </p>
+          step.status === 'pending_action' ? (
+            <p className="mt-1 break-words rounded-md bg-sky-500/10 px-2 py-1 text-[12px] leading-6 text-sky-800 dark:text-sky-300">
+              <span className="font-bold">اقدام باقی‌مانده پس از نصب:</span> {step.detail}
+            </p>
+          ) : (
+            <p className="mt-0.5 break-words text-[12px] leading-6 text-muted-foreground">
+              {step.detail}
+            </p>
+          )
         )}
       </div>
     </li>

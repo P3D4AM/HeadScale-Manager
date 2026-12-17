@@ -172,6 +172,179 @@ def ufw_disable(dry_run: bool = False) -> bool:
         return False
 
 
+# ═════════════════════ تحلیل قواعد واقعی UFW (اصلاح ممیزی بتا.۸) ═════════════════════
+
+
+@dataclass
+class UfwRule:
+    """یک قاعدهٔ کاربر UFW (خط از «ufw status»).
+
+    ترتیب مهم است: ارزیابی UFW نخستین تطابق برنده است؛ قواعد به همان
+    ترتیبِ خروجی نگه داشته می‌شوند.
+    """
+
+    spec: str        # «22/tcp»، «80»، «80,443/tcp»، «Anywhere»…
+    action: str      # ALLOW | DENY | REJECT | LIMIT (بزرگ‌نویسی نرمال‌شده)
+    direction: str   # IN | OUT | FWD
+    v6: bool = False
+
+
+@dataclass
+class UfwRuleset:
+    """تصویر پارس‌شدهٔ «ufw status verbose» — policy پیش‌فرض + قواعد به ترتیب."""
+
+    default_incoming: str = "unknown"   # allow | deny | reject | unknown
+    default_outgoing: str = "unknown"
+    rules: list = field(default_factory=list)  # list[UfwRule] — به ترتیب ارزیابی
+    parsed: bool = False                 # آیا خروجی اصلاً قابل پارس بود؟
+    unparsed_rules: bool = False         # خط قاعدهٔ مبهم دیده شد → همهٔ تحلیل‌ها unknown
+
+    def find_port_status(self, port: int, proto: str, v6: bool) -> str:
+        """وضعیت این پورت در «این» خانواده (v4/v6) بر اساس قواعد واقعی.
+
+        قواعد کاربر به ترتیب ارزیابی می‌شوند (نخستین تطبيق برنده):
+          * قاعدهٔ DENY/REJECT تطبیق‌یافته → «blocked»
+          * قاعدهٔ ALLOW/LIMIT تطبیق‌یافته → «allowed» (LIMIT = مجاز با محدودیت نرخ)
+          * قاعدهٔ OUT/FWD فقط در جهت خودش معنا دارد — در ارزیابی IN نادیده
+        بدون قاعدهٔ تطبیقی → policy پیش‌فرض ورودی ملاک است.
+        خروجی: allowed | blocked | unknown (policy ناشناخته/قاعدهٔ مبهم).
+        """
+        if self.unparsed_rules:
+            return "unknown"  # خطِ قاعدهٔ مبهم دیده شده — تحلیلِ ترتیب معتبر نیست
+        for rule in self.rules:
+            if rule.direction != "IN":
+                continue
+            if rule.v6 != v6:
+                continue
+            if not _ufw_spec_matches(rule.spec, port, proto):
+                continue
+            if rule.action in ("DENY", "REJECT"):
+                return "blocked"
+            if rule.action in ("ALLOW", "LIMIT"):
+                return "allowed"
+            return "unknown"  # action ناشناخته — محافظه‌کارانه
+        if self.default_incoming == "allow":
+            return "allowed"
+        if self.default_incoming in ("deny", "reject"):
+            return "blocked"
+        return "unknown"
+
+    def combined_port_status(self, port: int, proto: str) -> str:
+        """وضعیت پورت با درنظرگرفتن هر دو خانوادهٔ IPv4 و IPv6.
+
+        هر دو مجاز → allowed؛ هر دو مسدود → blocked؛ اختلاف/نامشخصی → unknown
+        (ادعای «مجاز» وقتی یکی از دو خانواده نامشخص است صادقانه نیست).
+        """
+        v4 = self.find_port_status(port, proto, v6=False)
+        v6 = self.find_port_status(port, proto, v6=True)
+        if v4 == "blocked" or v6 == "blocked":
+            return "blocked"
+        if v4 == "allowed" and v6 == "allowed":
+            return "allowed"
+        return "unknown"
+
+    def explicit_block_on(self, port: int, proto: str) -> bool:
+        """آیا قاعدهٔ DENY/REJECT صریحی روی این پورت هست؟
+
+        برای مسیر «مدیریت با UFW»: حتی بعد از allow ما، قاعدهٔ DENY قبلی ممکن
+        است (بسته به ترتیب) جلو بزند — چنین پورتی را «مجاز» اعلام نمی‌کنیم.
+        """
+        for rule in self.rules:
+            if rule.direction == "IN" and rule.action in ("DENY", "REJECT"):
+                if _ufw_spec_matches(rule.spec, port, proto):
+                    return True
+        return False
+
+
+def _ufw_spec_matches(spec: str, port: int, proto: str) -> bool:
+    """آیا این spec قاعدهٔ UFW با پورت/پروتکل داده‌شده تطبیق می‌کند؟
+
+    شکل‌های رایج: «22/tcp»، «80»، «80,443/tcp»، «Anywhere»، «8080:8090/tcp»،
+    «v6» در spec نیست (در UfwRule.v6 است). تطبیقِ سخت‌گیرانه: spec مبهم
+    (مثل نام پروفایل یا بازهٔ پیچیده) → False؛ محافظه‌کارانه چون فقط برای
+    «تشخیص مجاز/مسدود» است، نه تولید تغییر.
+    """
+    spec = (spec or "").strip()
+    if not spec or spec.lower() in ("anywhere", "all"):
+        return True  # قاعدهٔ همهٔ پورت‌ها
+    parts = spec.split("/")
+    if len(parts) == 2:
+        ports_part, rule_proto = parts[0], parts[1].strip().lower()
+        if rule_proto not in ("tcp", "udp", "any", "tcp/udp"):
+            return False
+        if rule_proto not in ("any", "tcp/udp") and rule_proto != proto:
+            return False
+    else:
+        ports_part = parts[0]
+    for tok in ports_part.split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        if tok.isdigit():
+            if int(tok) == int(port):
+                return True
+        elif ":" in tok:  # بازهٔ پورت
+            lo, _, hi = tok.partition(":")
+            if lo.isdigit() and hi.isdigit() and int(lo) <= int(port) <= int(hi):
+                return True
+        else:
+            return False  # spec غیرعددی (پروفایل و…)) — تطبیق نمی‌کنیم
+    return False
+
+
+def parse_ufw_status_verbose(text: str) -> UfwRuleset:
+    """پارس خروجی «ufw status verbose» به policy پیش‌فرض + قواعد به ترتیب.
+
+    خروجی نمونه (فرمت پایدار در نسخه‌های ۰.۳۴ تا ۲.x+):
+        Status: active
+        Logging: on (low)
+        Default: deny (incoming), allow (outgoing), disabled (routed)
+        New profiles: skip
+
+        To                         Action      From
+        --                         ------      ----
+        22/tcp                     ALLOW IN    Anywhere
+        80,443/tcp                 ALLOW IN    Anywhere
+        3478/udp                   DENY IN     Anywhere
+        22/tcp (v6)                ALLOW IN    Anywhere (v6)
+    """
+    ruleset = UfwRuleset()
+    if not text or "Status: active" not in text:
+        return ruleset  # غیرفعال/ناموفق → parsed=False (فراخواننده unknown می‌گیرد)
+    in_rules = False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("Default:"):
+            m = re.search(r"(allow|deny|reject)\s*\(\s*incoming", line, re.IGNORECASE)
+            if m:
+                ruleset.default_incoming = m.group(1).lower()
+            m = re.search(r"(allow|deny|reject|disabled)\s*\(\s*outgoing", line, re.IGNORECASE)
+            if m:
+                ruleset.default_outgoing = m.group(1).lower()
+            continue
+        if line.startswith("To") and "Action" in line and "From" in line:
+            in_rules = True
+            continue
+        if line.startswith("--") or not line:
+            continue
+        if not in_rules:
+            continue
+        # «22/tcp (v6)    ALLOW IN    Anywhere (v6)» — یا با FROM دلخواه
+        m = re.match(r"^(\S+)(\s*\(v6\))?\s+(ALLOW|DENY|REJECT|LIMIT)\s+(IN|OUT|FWD)\b", line)
+        if not m:
+            # قاعدهٔ غیرقابل‌پارس (پروفایل اپلیکیشن و…) → کل تحلیل ترتیب مبهم
+            # می‌شود؛ find_port_status برای همهٔ پورت‌ها unknown برمی‌گرداند.
+            ruleset.unparsed_rules = True
+            continue
+        spec = m.group(1)
+        v6 = bool(m.group(2)) or "(v6)" in line
+        rules = m.group(3).upper()
+        direction = m.group(4).upper()
+        ruleset.rules.append(UfwRule(spec=spec, action=rules, direction=direction, v6=v6))
+    ruleset.parsed = True
+    return ruleset
+
+
 # ═══════════════════════════ بازرسی فایروال (فقط-خواندنی) ═══════════════════════════
 
 
@@ -206,6 +379,10 @@ class FirewallFacts:
     nft_seen: bool = False              # آیا اصلاً ruleset غیرخالی دیده شد؟
     inspect_errors: list = field(default_factory=list)   # خطاهای بازرسی (شفافیت)
     checked_at: str = ""
+    # قواعد واقعی UFW (فقط وقتی UFW فعال است معنا دارد) — policy پیش‌فرض و
+    # قواعد کاربر به ترتیب ارزیابی؛ مبنای تحلیل پورت‌به‌پورت (اصلاح ممیزی بتا.۸:
+    # «UFW فعال» به‌تنهایی یعنی «همه‌چیز باز» نیست!).
+    ufw_ruleset: "UfwRuleset | None" = None
 
 
 @dataclass
@@ -363,6 +540,9 @@ def inspect_firewall() -> FirewallFacts:
     facts = FirewallFacts(checked_at=time.strftime("%Y-%m-%d %H:%M:%S"))
 
     facts.ufw = ufw_status()
+    # قواعد واقعی UFW — فقط وقتی فعال است معنا دارد (برای تحلیل پورت‌به‌پورت)
+    if facts.ufw == "active":
+        facts.ufw_ruleset = parse_ufw_status_verbose(ufw_status_verbose())
 
     # firewalld — اگر فعال باشد، فایروال خارجی مدیریت‌کننده است
     if which("firewall-cmd") is not None:
@@ -447,7 +627,10 @@ def classify_firewall(facts: FirewallFacts) -> FirewallDecision:
     """تصمیم: چه کسی فایروال را مدیریت می‌کند و آیا واقعاً محدودکننده است.
 
     قواعد صادقانه:
-      * UFW فعال → مدیریت با UFW (مسیر خودمان؛ قواعد فقط «افزوده» می‌شوند).
+      * UFW فعال → مدیریت‌گر «خودمان» است (سیاست ufw قواعد را فقط «افزوده»
+        می‌کند)؛ اما «فعال بودن» به‌تنهایی «باز بودن» نیست: restrictive بودنش
+        از policy پیش‌فرض ورودی و قواعد واقعی DENY/REJECT محاسبه می‌شود
+        (Default deny → محدودکننده؛ صرفِ فعال‌بودن → هیچ ادعایی نمی‌کنیم).
       * firewalld فعال → مدیر خارجی؛ حتی اگر قواعدش باز باشد، ساختار zone-based
         را با اطمینان تحلیل نمی‌کنیم → محافظه‌کارانه «خارجی + نیازمند بررسی».
       * nft/iptables محدودکننده (policy drop یا DROP/REJECT در مسیر ورودی) →
@@ -460,7 +643,28 @@ def classify_firewall(facts: FirewallFacts) -> FirewallDecision:
     """
     reasons: list[str] = []
     if facts.ufw == "active":
-        return FirewallDecision("ufw", False, "high", ["UFW فعال است و مدیریت فایروال با خود UFW است."], facts)
+        ruleset = facts.ufw_ruleset or UfwRuleset()
+        if ruleset.parsed and not ruleset.unparsed_rules and ruleset.default_incoming != "unknown":
+            why = []
+            if ruleset.default_incoming in ("deny", "reject"):
+                why.append(f"policy پیش‌فرض ورودی UFW {ruleset.default_incoming} است")
+            deny_rules = [r for r in ruleset.rules
+                          if r.direction == "IN" and r.action in ("DENY", "REJECT")]
+            if deny_rules:
+                why.append(f"{len(deny_rules)} قاعدهٔ DENY/REJECT ورودی")
+            restrictive = bool(why)
+            note = ("قواعد واقعی UFW تحلیل شد — وضعیت هر پورت جداگانه از policy "
+                    "پیش‌فرض و قواعد کاربر محاسبه می‌شود."
+                    if not restrictive else
+                    "UFW فعال و محدودکننده: " + "، ".join(why) + ".")
+            return FirewallDecision("ufw", restrictive, "high", [note], facts)
+        # خروجی ufw قابل پارس قطعی نبود (یا policy پیش‌فرض نامشخص) → محافظه‌کارانه:
+        # بدون تحلیل قطعی، «باز» اعلام نمی‌شود.
+        return FirewallDecision(
+            "ufw", True, "low",
+            ["UFW فعال است اما قواعد/پیش‌فرضش قابل تحلیل قطعی نبود — بدون ادعای بازبودن پورت‌ها."],
+            facts,
+        )
 
     if facts.firewalld == "active":
         reasons.append("firewalld فعال است و فایروال را مدیریت می‌کند (zone-based).")
@@ -618,14 +822,26 @@ def _state_append(state: dict, key: str, value) -> None:
 
 @dataclass
 class FirewallStepResult:
-    """خروجی configure_firewall — مبنای ثبت state و گزارش صادقانه."""
+    """خروجی configure_firewall — مبنای ثبت state و گزارش صادقانه.
+
+    واژگان وضعیت پورت (سه مفهوم کاملاً جدا — ممیزی بتا.۸):
+      * "allowed-by-hem"  — قاعدهٔ مجازِ «تأییدشدهٔ» خود ابزار در فایروال محلی
+                            (ادعای محلی؛ دسترسی واقعی از اینترنت ≠ این)
+      * "allowed-local"   — قاعده/پیش‌فرض موجودِ فایروال محلی اجازه می‌دهد
+      * "blocked-local"   — فایروال محلی صریحاً مسدود می‌کند
+      * "unknown"         — قابل تعیین نیست (هیچ ادعایی نمی‌کنیم)
+    «تأیید بیرونی واقعی» (verified-external) فقط از پروب‌های بیرونی گام سلامت
+    می‌آید و جداگانه در گزارش ثبت می‌شود — هرگز از تحلیل محلی استنتاج نمی‌شود.
+    """
 
     policy: str = "ufw"                  # ufw | keep | unmanaged
     outcome: str = "unmanaged"           # managed | preserved | unmanaged
     managed_by: str = "none"             # ufw | firewalld | native | none | unknown
     restrictive: bool = False
-    ports_open: bool = False             # بازبودن پورت‌های لازم با اطمینان
+    ports_open: bool = False   # منسوخ در معنا؛ = همهٔ پورت‌های لازمِ محلی مجاز (ports_allowed)
+    ports_all_allowed: bool = False  # همهٔ پورت‌های لازم وضعیت مجازِ محلیِ معتبر دارند
     rules_added: list = field(default_factory=list)
+    rules_failed: list = field(default_factory=list)   # قواعدی که ایجادشان شکست خورد
     pending_action: bool = False         # نیاز به اقدام دستی (نه شکست)
     pending_reasons: list = field(default_factory=list)
     port_status: dict = field(default_factory=dict)      # "22/tcp" → وضعیت
@@ -633,31 +849,44 @@ class FirewallStepResult:
     snapshot_file: str | None = None
     facts: FirewallFacts = field(default_factory=lambda: FirewallFacts())
 
-    def needed_ports(self, ssh_port: int | None, derper_enabled: bool) -> list[str]:
-        """پورت‌های لازم این پیکربندی — «نصبِ سرویس» ≠ «دسترسی از اینترنت»."""
+    def needed_ports(self, ssh_port: int | None, derper_enabled: bool,
+                     caddy_active: bool = True,
+                     listen_port: int | None = None) -> list[str]:
+        """پورت‌های لازم این پیکربندی — از تنظیمات واقعی، نه همیشهٔ 80/443.
+
+        * Caddy فعال (install/reuse) → 80/tcp + 443/tcp (معماری پروکسی).
+        * Caddy خاموش (skip) → پورت Listen واقعی headscale (پیش‌فرض 8080).
+        * UDP 3478 فقط وقتی DERP تعبیه‌شده فعال است.
+        * پورت SSH جداگانه و به‌عنوان پورت «مدیریتی» (جلوگیری از قطع دسترسی)
+          در ابتدای فهرست — نه به‌عنوان پورت سرویس.
+        «نصبِ سرویس روی پورت» ≠ «دسترسی از اینترنت».
+        """
         ports: list[str] = []
         if ssh_port:
             ports.append(f"{int(ssh_port)}/tcp")
-        ports += ["80/tcp", "443/tcp"]
+        if caddy_active:
+            ports += ["80/tcp", "443/tcp"]
+        elif listen_port:
+            ports.append(f"{int(listen_port)}/tcp")
         if derper_enabled:
             ports.append("3478/udp")
         return ports
 
 
-def _manual_instructions(decision: FirewallDecision, ssh_port: int | None,
-                         derper_enabled: bool) -> list[str]:
+def _split_port_spec(spec: str) -> tuple[int, str] | None:
+    """«22/tcp» → (22, "tcp")؛ خروجی None یعنی spec نامعتبر."""
+    m = re.match(r"^(\d+)/(tcp|udp)$", spec or "")
+    return (int(m.group(1)), m.group(2)) if m else None
+
+
+def _manual_instructions(decision: FirewallDecision, needed: list[str],
+                         ssh_port: int | None, caddy_active: bool = True) -> list[str]:
     """دستورالعمل متناسب با وضعیت قابل‌تشخیص سرور — بدون تولید دستور تغییرِ
-    ساختارهای نامشخص (سیاست B)."""
-    ports = []
-    if ssh_port:
-        ports.append(f"{int(ssh_port)}/tcp (SSH)")
-    ports += ["80/tcp", "443/tcp"]
-    if derper_enabled:
-        ports.append("3478/udp (DERP تعبیه‌شده)")
-    lines = [
-        fmt("fw_manual_ports_needed", ports="، ".join(ports)),
-    ]
-    if decision.managed_by == "firewalld":
+    ساختارهای نامشخص (سیاست B). پورت‌ها همان پورت‌های «واقعیِ» این پیکربندی."""
+    lines = [fmt("fw_manual_ports_needed", ports="، ".join(needed))]
+    if decision.managed_by == "ufw" and decision.facts.ufw_ruleset is not None:
+        lines.append(fmt("fw_manual_ufw_keep"))
+    elif decision.managed_by == "firewalld":
         lines.append(fmt("fw_manual_firewalld"))
     elif decision.managed_by == "native":
         if decision.facts.iptables_backend == "legacy":
@@ -684,6 +913,8 @@ def configure_firewall(
     dry_run: bool = False,
     state: dict | None = None,
     simulate_installed: set | None = None,
+    caddy_active: bool = True,
+    listen_port: int | None = None,
 ) -> FirewallStepResult:
     """اجرای گام فایروال طبق سیاست انتخابی — بدون متوقف‌کردن نصب.
 
@@ -691,10 +922,11 @@ def configure_firewall(
       * "ufw" — مدیریت با UFW. اگر فایروال خارجی محدودکننده‌ای (native
         nftables/firewalld/iptables) مدیریت سیستم را در دست داشته باشد، به
         «حفظ فایروال موجود» تغییر مسیر می‌دهیم (pending_action؛ بدون دست‌زدن).
-      * "keep" — فایروال موجود حفظ می‌شود؛ هیچ تغییری انجام نمی‌شود؛ پورت‌ها
-        تا حد امکان تحلیل و در نبود اطمینان «نیازمند بررسی دستی» گزارش می‌شوند.
+      * "keep" — فایروال موجود حفظ می‌شود؛ هیچ تغییری انجام نمی‌شود؛ وضعیت
+        هر پورت از قواعد واقعی (UFW ruleset / policy زنجیره‌ها) و در نبود
+        اطمینان، «unknown» گزارش می‌شود.
       * "unmanaged" — مدیریت فایروال کاملاً با مدیر سرور؛ فقط نیازها اعلام
-        می‌شود؛ هیچ ادعایی دربارهٔ بازبودن پورت‌ها نمی‌کنیم.
+        می‌شود؛ هیچ ادعایی دربارهٔ پورت‌ها نمی‌کنیم.
 
     خروجیِ pending_action=True یعنی «نصب ادامه می‌یابد؛ این اقدام باقی مانده» —
     این هرگز شکست گام نیست و گام‌های بعدی (سرویس/سلامت/گزارش) اجرا می‌شوند.
@@ -708,6 +940,9 @@ def configure_firewall(
         simulate_installed: بسته‌هایی که گام‌های قبلیِ همین اجرای شبیه‌سازی‌شده
             «برنامه‌ریزی نصب» کرده‌اند (در dry-run، which() هنوز None است؛ بدون
             این، گام فایروال نصب ufw را دوباره برنامه‌ریزی می‌کرد).
+        caddy_active: Caddy فعال است (install/reuse) → 80/443 لازم است؛ False
+            (skip) → فقط پورت Listen واقعی headscale لازم است.
+        listen_port: پورت Listen واقعی headscale (وقتی Caddy خاموش است).
     """
     state = state if state is not None else {}
     simulate_installed = simulate_installed or set()
@@ -723,16 +958,29 @@ def configure_firewall(
         policy=policy, managed_by=decision.managed_by,
         restrictive=decision.restrictive, facts=facts,
     )
-    needed = result.needed_ports(ssh_port, derper_enabled)
+    needed = result.needed_ports(ssh_port, derper_enabled,
+                                 caddy_active=caddy_active, listen_port=listen_port)
+    service_ports = [p for p in needed if not (ssh_port and p == f"{int(ssh_port)}/tcp")]
 
     def _record(pending: bool, reasons: list, ports: dict, outcome: str,
                 instructions: list | None = None,
-                actions_list: list | None = None) -> FirewallStepResult:
+                actions_list: list | None = None,
+                rules_failed: list | None = None) -> FirewallStepResult:
         result.pending_action = pending
         result.pending_reasons = reasons
         result.port_status = ports
         result.outcome = outcome
         result.manual_instructions = instructions or []
+        result.rules_failed = rules_failed or []
+        # ports_all_allowed فقط با شواهد: همهٔ پورت‌های لازم وضعیت مجازِ محلیِ
+        # معتبر (allowed-by-hem / allowed-local) دارند و هیچ قاعده‌ای شکست نخورده.
+        result.ports_all_allowed = (
+            not pending
+            and not result.rules_failed
+            and bool(ports)
+            and all(s in ("allowed-by-hem", "allowed-local") for s in ports.values())
+        )
+        result.ports_open = result.ports_all_allowed  # سازگاری با نام قبلی state
         state["firewall"] = {
             "policy": policy,
             "detected": {
@@ -752,8 +1000,10 @@ def configure_firewall(
             },
             "checked_at": facts.checked_at,
             "actions": actions_list or [],
-            "ports_open": result.ports_open,
+            "ports_all_allowed": result.ports_all_allowed,
+            "ports_open": result.ports_all_allowed,  # سازگاری با کلید قبلی
             "ports": result.port_status,
+            "rules_failed": result.rules_failed,
             "pending_action": result.pending_action,
             "pending_reasons": result.pending_reasons,
             "manual_instructions": result.manual_instructions,
@@ -763,34 +1013,52 @@ def configure_firewall(
     # ─── سیاست C: مدیریت کامل با مدیر سرور — هیچ تغییری، هیچ ادعایی ───
     if policy == "unmanaged":
         reasons = [fmt("fw_unmanaged_note")]
-        ports = {p: "unverified" for p in needed}
+        ports = {p: "unknown" for p in needed}
         if decision.restrictive or decision.managed_by in ("firewalld", "native"):
             reasons.append(decision.reasons[0] if decision.reasons else "")
-        instructions = _manual_instructions(decision, ssh_port, derper_enabled)
-        result.ports_open = False
-        _record(True, [r for r in reasons if r], ports, "unmanaged", instructions)
-        return result
+        instructions = _manual_instructions(decision, needed, ssh_port, caddy_active)
+        return _record(True, [r for r in reasons if r], ports, "unmanaged", instructions)
 
     # ─── سیاست B (صریح): حفظ فایروال موجود — تحلیل، بدون تغییر ───
     if policy == "keep":
+        if decision.managed_by == "ufw" and facts.ufw_ruleset is not None:
+            # قواعد واقعی UFW تحلیل می‌شود — policy پیش‌فرض + قواعد به ترتیب؛
+            # هیچ تغییری در قواعد موجود ایجاد نمی‌شود.
+            ruleset = facts.ufw_ruleset
+            ports: dict = {}
+            for p in needed:
+                spec = _split_port_spec(p)
+                if spec is None:
+                    ports[p] = "unknown"
+                    continue
+                st = ruleset.combined_port_status(spec[0], spec[1])
+                ports[p] = {"allowed": "allowed-local", "blocked": "blocked-local"}.get(st, "unknown")
+            unallowed = [p for p, s in ports.items() if s != "allowed-local"]
+            if unallowed:
+                reasons = [
+                    fmt("fw_keep_ufw_not_allowed", ports="، ".join(unallowed)),
+                    *(decision.reasons or []),
+                ]
+                instructions = _manual_instructions(decision, needed, ssh_port, caddy_active)
+                return _record(True, reasons, ports, "preserved", instructions)
+            return _record(False, [], ports, "preserved")
         if decision.managed_by in ("firewalld", "native") or decision.restrictive:
             ports = {p: "unknown" for p in needed}
             reasons = [
                 fmt("fw_keep_foreign", manager=decision.managed_by),
                 *(decision.reasons or []),
             ]
-            instructions = _manual_instructions(decision, ssh_port, derper_enabled)
-            result.ports_open = False
+            instructions = _manual_instructions(decision, needed, ssh_port, caddy_active)
             return _record(True, reasons, ports, "preserved", instructions)
         if decision.managed_by == "unknown":
             ports = {p: "unknown" for p in needed}
             reasons = [fmt("fw_keep_unknown")]
-            instructions = _manual_instructions(decision, ssh_port, derper_enabled)
-            result.ports_open = False
+            instructions = _manual_instructions(decision, needed, ssh_port, caddy_active)
             return _record(True, reasons, ports, "preserved", instructions)
-        # فایروال محدودکننده‌ای وجود ندارد → پورت‌ها با تحلیل باز گزارش می‌شوند
-        ports = {p: "open-by-analysis" for p in needed}
-        result.ports_open = True
+        # فایروال محدودکننده‌ای وجود ندارد → پورت‌ها در «فایروال محلی» مجازند.
+        # این «مجازبودن محلی» است — دسترسی واقعی از اینترنت چیز دیگری است
+        # (فایروال ارائه‌دهنده/NAT/SG) و جداگانه گزارش می‌شود.
+        ports = {p: "allowed-local" for p in needed}
         return _record(False, [], ports, "preserved")
 
     # ─── سیاست A: مدیریت با UFW ───
@@ -799,24 +1067,21 @@ def configure_firewall(
         ports = {p: "unknown" for p in needed}
         reasons = [fmt("fw_foreign_preserved", manager=decision.managed_by),
                    *(decision.reasons or [])]
-        instructions = _manual_instructions(decision, ssh_port, derper_enabled)
-        result.ports_open = False
+        instructions = _manual_instructions(decision, needed, ssh_port, caddy_active)
         return _record(True, reasons, ports, "preserved", instructions)
 
     # A-2) وضعیت قابل‌تشخیص نیست → بدون تحلیل قطعی دست نمی‌زنیم
     if decision.managed_by == "unknown":
         ports = {p: "unknown" for p in needed}
         reasons = [fmt("fw_unknown_state")]
-        instructions = _manual_instructions(decision, ssh_port, derper_enabled)
-        result.ports_open = False
+        instructions = _manual_instructions(decision, needed, ssh_port, caddy_active)
         return _record(True, reasons, ports, "preserved", instructions)
 
     # A-3) بدون پورت SSH مطمئن، فعال‌سازی ufw خطر قفل‌شدن سرور دارد
     if ssh_port is None or not (1 <= int(ssh_port) <= 65535):
         ports = {p: "unknown" for p in needed}
         reasons = [fmt("ssh_port_unknown")]
-        instructions = _manual_instructions(decision, ssh_port, derper_enabled)
-        result.ports_open = False
+        instructions = _manual_instructions(decision, needed, ssh_port, caddy_active)
         return _record(True, reasons, ports, "preserved", instructions)
 
     # A-4) snapshot قبل از تغییر — در dry-run فقط مسیر آینده اعلام می‌شود
@@ -862,8 +1127,7 @@ def configure_firewall(
             actions.append(fmt("fw_action_install_ufw"))
             if which("ufw") is None:
                 reasons = [fmt("ufw_install_failed")]
-                instructions = _manual_instructions(decision, ssh_port, derper_enabled)
-                result.ports_open = False
+                instructions = _manual_instructions(decision, needed, ssh_port, caddy_active)
                 return _record(True, reasons, {p: "unknown" for p in needed},
                                "preserved", instructions)
     if status == "not-installed":
@@ -893,9 +1157,8 @@ def configure_firewall(
             # فعال‌سازی انجام نمی‌شود؛ نصب ادامه می‌یابد (اقدام دستی)
             reasons = [fmt("firewall_consent_deferred")]
             instructions = [fmt("fw_manual_consent_note")] + _manual_instructions(
-                decision, ssh_port, derper_enabled
+                decision, needed, ssh_port, caddy_active
             )
-            result.ports_open = False
             # در dry-run قواعد را «برنامه‌ریزی‌شده» گزارش می‌کنیم؛ در اجرای واقعی
             # اینجا دست نمی‌زنیم و برمی‌گردیم (قاعدهٔ بدون فعال‌سازی نیمه‌کاره نمی‌سازیم)
             return _record(True, reasons, {p: "unknown" for p in needed},
@@ -915,51 +1178,80 @@ def configure_firewall(
         if choice != "continue":
             reasons = [fmt("firewall_consent_cancelled")]
             instructions = [fmt("fw_manual_consent_note")] + _manual_instructions(
-                decision, ssh_port, derper_enabled
+                decision, needed, ssh_port, caddy_active
             )
-            result.ports_open = False
             return _record(True, reasons, {p: "unknown" for p in needed},
                            "preserved", instructions)
 
-    # A-7) قواعد — اولِ اول: SSH (idempotent؛ قواعد موجود پاک نمی‌شوند)
-    rules: list[tuple[int, str, str]] = [
-        (int(ssh_port), "tcp", "SSH (hem)"),
-        (80, "tcp", "HTTP caddy (hem)"),
-        (443, "tcp", "HTTPS caddy (hem)"),
-    ]
+    # A-7) قواعد — اولِ اول: SSH (idempotent؛ قواعد موجود پاک نمی‌شوند).
+    #      موفقیت/شکست «هر قاعده» جداگانه ثبت می‌شود؛ قاعدهٔ شکست‌خورده هرگز
+    #      «مجاز» گزارش نمی‌شود (ممیزی بتا.۸: شکست یک ufw allow نادیده گرفته
+    #      نمی‌شود) و rollback فقط قواعدِ واقعاً ایجادشدهٔ همین اجرا را برمی‌گرداند.
+    rules: list[tuple[int, str, str]] = [(int(ssh_port), "tcp", "SSH (hem)")]
+    if caddy_active:
+        rules += [(80, "tcp", "HTTP caddy (hem)"), (443, "tcp", "HTTPS caddy (hem)")]
+    elif listen_port:
+        rules.append((int(listen_port), "tcp", "headscale listen (hem)"))
     if derper_enabled:
         rules.append((3478, "udp", "STUN embedded-DERP (hem)"))
 
+    # قواعد DENY/REJECT موجود روی همین پورت‌ها: حتی بعد از allow ما ممکن است
+    # (بسته به ترتیب) جلو بزنند — چنین پورتی را «مجاز» اعلام نمی‌کنیم.
+    preexisting_ruleset = facts.ufw_ruleset
+    blocked_preexisting: list[str] = []
+    if preexisting_ruleset is not None and preexisting_ruleset.parsed:
+        for port, proto, _comment in rules:
+            if preexisting_ruleset.explicit_block_on(port, proto):
+                blocked_preexisting.append(f"{port}/{proto}")
+
     added: list[str] = []
+    failed: list[str] = []
     for port, proto, comment in rules:
         if ufw_allow(port, proto, comment, dry_run=dry_run):
             added.append(f"{port}/{proto}")
             actions.append(f"ufw allow {port}/{proto}")
             _state_append(state, "firewall_rules_added", f"{port}/{proto}")
+        else:
+            failed.append(f"{port}/{proto}")
+            print(f"  ⚠ {fmt('fw_rule_failed', port=f'{port}/{proto}')}")
     result.rules_added = added
+    result.rules_failed = failed
 
     # A-8) فعال‌سازی با بررسی نتیجه — شکستِ فعال‌سازی شکستِ «عملیات فایروال»
-    #      است نه شکستِ کل نصب: قواعد خودمان rollback می‌شوند و اقدام دستی
-    #      ثبت می‌شود؛ نصب ادامه می‌یابد (سرویس headscale به فایروال وابسته نیست).
+    #      است نه شکستِ کل نصب: قواعدِ واقعاً ایجادشدهٔ همین اجرا rollback
+    #      می‌شوند (قاعدهٔ شکست‌خورده هرگز در firewall_rules_added نیست) و اقدام
+    #      دستی ثبت می‌شود؛ نصب ادامه می‌یابد.
     if enable_planned:
         if not ufw_enable(dry_run=dry_run):
             rollback_rules(state, dry_run=dry_run)
             reasons = [fmt("ufw_enable_failed")]
             instructions = [fmt("fw_manual_enable_note")] + _manual_instructions(
-                decision, ssh_port, derper_enabled
+                decision, needed, ssh_port, caddy_active
             )
-            result.ports_open = False
             return _record(True, reasons, {p: "unknown" for p in needed},
                            "preserved", instructions, actions_list=actions)
         actions.append("ufw --force enable")
         state["firewall_enabled_by_hem"] = True
         state["firewall_was_inactive_before"] = True
 
-    # موفقیت: پورت‌ها «به‌واسطهٔ کار خود ابزار» باز شدند
-    result.ports_open = True
-    ports = {p: "allowed-by-hem" for p in needed}
+    # نتیجهٔ نهایی — فقط قواعدِ «واقعاً ایجادشده» مجاز محسوب می‌شوند؛
+    # قاعدهٔ شکست‌خورده یا با DENY قبلیِ متناقض → unknown (ادعای مجاز نمی‌کنیم).
+    ports: dict = {}
+    for p in needed:
+        ports[p] = "allowed-by-hem"
+    for p in failed:
+        ports[p] = "unknown"
+    for p in blocked_preexisting:
+        ports[p] = "unknown"  # ترتیب قواعد متناقض قابل تضمین نیست
+    pending = bool(failed or blocked_preexisting)
+    reasons: list[str] = []
+    if failed:
+        reasons.append(fmt("fw_pending_failed_rules", ports="، ".join(failed)))
+    if blocked_preexisting:
+        reasons.append(fmt("fw_pending_conflict_rules", ports="، ".join(blocked_preexisting)))
     result.outcome = "managed"
-    _record(False, [], ports, "managed", actions_list=actions)
+    _record(pending, reasons, ports, "managed", actions_list=actions,
+            rules_failed=failed)
     state["firewall"]["snapshot_file"] = result.snapshot_file
     return result
 

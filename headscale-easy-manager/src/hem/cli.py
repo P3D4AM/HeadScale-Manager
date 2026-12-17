@@ -1076,9 +1076,15 @@ def cmd_uninstall(args) -> int:
 
 def main(argv=None) -> int:
     """نقطه ورود CLI — بازگرداندن کد خروج مطابق FACTS §10."""
-    hemlog.setup()
+    # اول آرگومان‌ها parse می‌شوند تا بدانیم dry-run است یا نه — بعد لاگ.
+    # در dry-run هیچ فایل/پوشهٔ لاگی نباید ساخته شود (hemlog.setup با no_file).
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    # استثنا: «install --dry-run» فقط برنامه‌ریزیِ فقط-خواندنی است؛ الزام root
+    # برداشته می‌شود (نصب واقعی همچنان به sudo نیاز دارد — کد ۳).
+    _dryrun_install = args.command == "install" and getattr(args, "dry_run", False)
+    hemlog.setup(no_file=_dryrun_install)
 
     if args.command is None:
         parser.print_help()
@@ -1087,9 +1093,6 @@ def main(argv=None) -> int:
     if getattr(args, "non_interactive", False):
         set_non_interactive(True)
 
-    # استثنا: «install --dry-run» فقط برنامه‌ریزیِ فقط-خواندنی است؛ الزام root
-    # برداشته می‌شود (نصب واقعی همچنان به sudo نیاز دارد — کد ۳).
-    _dryrun_install = args.command == "install" and getattr(args, "dry_run", False)
     if _dryrun_install and os.geteuid() != 0:
         print("⚠ [dry-run] بدون root اجرا می‌شود — فقط برنامه‌ریزی است؛ برای نصب واقعی sudo لازم است.")
     if args.command in ROOT_REQUIRED and os.geteuid() != 0 and not _dryrun_install:

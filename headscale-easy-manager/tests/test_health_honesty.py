@@ -21,7 +21,7 @@ magic_dns_base: ts.health.example.com
 headscale_version: "0.29.5"
 caddy_mode: reuse
 embedded_derp: {derp}
-firewall: false
+firewall_policy: keep
 ssh_port: "22"
 first_user: admin
 acme_email: ""
@@ -33,7 +33,7 @@ magic_dns_base: ts.health.example.com
 headscale_version: "0.29.5"
 caddy_mode: skip
 embedded_derp: false
-firewall: false
+firewall_policy: keep
 ssh_port: "22"
 first_user: admin
 acme_email: ""
@@ -81,7 +81,7 @@ def _run_flow(tmp_path, monkeypatch, capsys, *, https=True, dns_ok=True,
     if https:
         conf.write_text(_CONF_HTTPS.format(derp="true" if derp else "false"), encoding="utf-8")
     else:
-        conf.write_text(_CONF_NOHTTPS, encoding="utf-8")
+        conf.write_text(_CONF_NOHTTPS.format(derp="false"), encoding="utf-8")
 
     # مسیرهای state/گزارش در محیط تست
     monkeypatch.setattr(C, "STATE_FILE", str(tmp_path / "state.json"))
@@ -105,6 +105,16 @@ def _run_flow(tmp_path, monkeypatch, capsys, *, https=True, dns_ok=True,
             advice="DNS درست است." if dns_ok else "رکورد A ناهمخوان است.",
         ),
     )
+
+    # فایروال — مستقل از ماشینِ تست: بازرسی ماک‌شده به «بدون فایروال
+    # محدودکننده» → سیاست keep یعنی allowed-local بدون تغییر قواعد.
+    from hem.system import firewall as fw_mod
+    clean_facts = fw_mod.FirewallFacts(
+        ufw="inactive", firewalld="inactive", nft_seen=False,
+        input_policy_v4="unknown", input_policy_v6="unknown",
+    )
+    monkeypatch.setattr(fw_mod, "inspect_firewall", lambda: clean_facts)
+    monkeypatch.setattr(fw_mod, "which", lambda name: None)
 
     # شناسایی سرویس‌ها/بسته‌ها
     monkeypatch.setattr(packages, "apt_update", lambda **kw: None)

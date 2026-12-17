@@ -72,7 +72,7 @@ export interface PlanStep {
   stage: number
   total: number
   title: string
-  status: 'running' | 'ok' | 'needs_action' | 'failed'
+  status: 'running' | 'ok' | 'needs_action' | 'pending_action' | 'failed'
   detail?: string
   risk?: 'safe' | 'risky'
 }
