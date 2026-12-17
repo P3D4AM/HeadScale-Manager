@@ -670,19 +670,17 @@ jobs:
           import sys
           sys.path.insert(0, "src")
           from hem import constants as C
-          from hem.system import preflight
-          import inspect
           # سیستم‌عاملِ در حال اجرای این جاب واقعاً debian 12 است
+          osr = {}
           with open("/etc/os-release", encoding="utf-8") as f:
-              osr = dict(
-                  line.split("=", 1)[0] + "=" + line.split("=", 1)[1].strip().strip('"')
-                  for line in f.read().splitlines() if "=" in line
-              )
+              for line in f.read().splitlines():
+                  if "=" in line:
+                      key, _, value = line.partition("=")
+                      osr[key.strip()] = value.strip().strip('"')
           assert osr.get("ID", "").lower() == "debian", osr
           assert osr.get("VERSION_ID", "").split(".")[0] == "12", osr
           assert "12" in C.SUPPORTED_OS["debian"], C.SUPPORTED_OS
-          src = inspect.getsource(preflight.run_preflight)
-          print("container OS:", osr["PRETTY_NAME"], "— SUPPORTED (target distro)")
+          print("container OS:", osr.get("PRETTY_NAME", "?"), "— SUPPORTED (target distro)")
           PY
 
       - name: Full python test suite on real Debian 12
