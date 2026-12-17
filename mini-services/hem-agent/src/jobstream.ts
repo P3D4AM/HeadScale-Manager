@@ -58,12 +58,17 @@ export function parseStepLine(rawLine: string): ParsedInstallStep | null {
 
 // Install final states (fix 4.4 — contractual labels from 5-b) and update messages
 // (fix 4.7). The strings come verbatim from src/hem/i18n.py.
+// pending_verification headline was generalized in the firewall redesign (a
+// pending firewall port check also maps here); the old label stays as a
+// secondary marker so logs from older installs still parse.
 const FINAL_STATE_MARKERS: Array<{ label: string; state: string }> = [
   { label: "نصب انجام شد و صحت آن تأیید شد.", state: "verified" },
   { label: "نصب کاملاً موفق است.", state: "full_success" },
-  { label: "DNS یا گواهی TLS هنوز آماده نیست.", state: "pending_verification" },
+  { label: "نصب انجام شد؛ تأیید بیرونی (DNS/گواهی/پورت فایروال) هنوز کامل نیست.", state: "pending_verification" },
   { label: "نصب انجام شد اما سرویس آماده نیست.", state: "service_not_ready" },
   { label: "بخشی از عملیات شکست خورده است.", state: "partial_failure" },
+  // سازگاری با لاگ‌های نصب‌های قدیمی‌تر (پیش از بازطراحی فایروال)
+  { label: "DNS یا گواهی TLS هنوز آماده نیست.", state: "pending_verification" },
 ];
 
 const UPDATE_STATE_MARKERS: Array<{ label: string; state: string }> = [

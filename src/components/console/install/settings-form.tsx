@@ -30,12 +30,17 @@ import type { InstallPlanField, InstallSettings } from '@/lib/install/types'
 import type { InstallFormValidation } from '@/lib/install/validation'
 import { isValidFqdn } from '@/lib/install/validation'
 
-/** برچسب فارسی مقادیر enum شناخته‌شده (caddy_mode) */
+/** برچسب فارسی مقادیر enum شناخته‌شده (caddy_mode، firewall_policy) */
 const ENUM_FA: Record<string, Record<string, string>> = {
   caddy_mode: {
     install: 'نصب Caddy جدید (توصیه‌شده)',
     reuse: 'استفاده از Caddy موجود',
     skip: 'بدون پروکسی — فقط تست',
+  },
+  firewall_policy: {
+    ufw: 'با UFW مدیریت شود (توصیه‌شده)',
+    keep: 'فایروال موجود حفظ شود (فقط گزارش)',
+    unmanaged: 'مدیریت فایروال کاملاً با من است',
   },
 }
 

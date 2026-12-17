@@ -53,6 +53,8 @@ export interface InstallSettings {
   caddy_mode?: 'install' | 'reuse' | 'skip'
   embedded_derp?: boolean
   firewall?: boolean
+  /** Three explicit firewall states (Debian 12 redesign): ufw | keep | unmanaged */
+  firewall_policy?: 'ufw' | 'keep' | 'unmanaged'
   ssh_port?: number | ''
   cameras?: CameraDevice[]
 }

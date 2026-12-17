@@ -1,21 +1,24 @@
-"""تست ۴.۶ — ایمنی UFW: snapshot قبل از تغییر، رضایت صریح، بررسی فعال‌سازی و rollback.
+"""تست‌های ایمنی و سیاست‌های فایروال (بازطراحی تسک Debian 12).
 
-  (الف) شکست «ufw --force enable» → NeedsActionError (نه گزارش موفقیت).
-  (ب) سرویس سفارشی روی پورت 8443 (0.0.0.0) + غیرتعاملی → توقف با NeedsActionError
-        و نام‌بردن از سرویس/پورت.
-  (ج) همان سناریو در حالت تعاملی → انتخاب «لغو»، فایروال فعال نمی‌شود.
-  (د) فایل snapshot با متن قواعد و پورت‌ها (۰۶۰۰) نوشته می‌شود.
-  (هـ) rollback: فقط قواعد خودمان حذف + غیرفعال‌سازی ufw اگر خودمان فعال کرده بودیم.
+پوشش:
+  * سیاست A (ufw): نصب/قواعد اول-SSH/idempotent/فعال‌سازی با بررسی نتیجه.
+  * سیاست B (keep) و فایروال خارجی محدودکننده در سیاست ufw: حفظ کامل،
+    بدون حتی یک فرمان تغییر؛ pending_action (نه شکست، نه موفقیت کاذب).
+  * سیاست C (unmanaged): هیچ فرمانی؛ هیچ ادعایی دربارهٔ پورت‌ها.
+  * dry-run: snapshot نوشته نمی‌شود (فقط اعلام مسیر آینده)؛ نصب ufw
+    دوباره برنامه‌ریزی نمی‌شود (simulate_installed)؛ فرمان جهش‌دهنده هرگز
+    بدون dry_run اجرا نمی‌شود.
+  * رضایت صریح (اصلاح ۴.۶): غیرتعاملی/dry-run → تعویق، نه توقفِ نصب.
+  * rollback فقط کارهای خودمان.
 """
-
 
 import pytest
 
 from hem import constants as C
 from hem.core import prompts
 from hem.core.exec import ExecResult, HemExecError
-from hem.core.runner import NeedsActionError
 from hem.system import firewall
+
 
 _SS_CLEAN = """\
 Netid  State  Recv-Q Send-Q Local Address:Port  Peer Address:Port Process
@@ -29,20 +32,55 @@ _SS_RISKY = _SS_CLEAN + (
     'users:(("custom-svc",pid=950,fd=4))\n'
 )
 
+# nft ruleset باز (Debian 12 با Docker) و بسته (policy drop)
+_NFT_OPEN = """\
+table ip filter {
+\tchain INPUT {
+\t\ttype filter hook input priority filter; policy accept;
+\t}
+\tchain FORWARD {
+\t\ttype filter hook forward priority filter; policy drop;
+\t\tjump DOCKER-USER
+\t}
+\tchain DOCKER-USER {
+\t}
+}
+"""
 
-def _fake_run_factory(ss_text: str, *, enable_fails=False, commands=None):
+_NFT_RESTRICTIVE = """\
+table ip filter {
+\tchain INPUT {
+\t\ttype filter hook input priority filter; policy accept;
+\t\ttcp dport 22 accept
+\t\tcounter drop
+\t}
+}
+"""
+
+
+def _fake_run_factory(ss_text: str, *, nft_text: str = "", ipt_text: str = "",
+                      enable_fails=False, ufw_status_text="Status: inactive\n",
+                      commands=None):
     """run شبیه‌سازی‌شده: پاسخ به ufw/ss/nft/iptables — بقیه خطا می‌دهد."""
 
     def fake_run(cmd, check=True, timeout=None, dry_run=False, env=None, **kw):
-        commands.append(list(cmd))
+        commands.append((list(cmd), dry_run))
         if cmd[:2] == ["ufw", "status"] and len(cmd) == 2:
-            return ExecResult(0, "Status: inactive\n", "", cmd)
+            return ExecResult(0, ufw_status_text, "", cmd)
         if cmd[:3] == ["ufw", "status", "verbose"]:
-            return ExecResult(0, "Status: inactive\nDefault: deny (incoming)\n", "", cmd)
+            return ExecResult(0, ufw_status_text + "Default: deny (incoming)\n", "", cmd)
         if cmd[:2] == ["ss", "-tulpn"]:
             return ExecResult(0, ss_text, "", cmd)
-        if cmd[0] in ("nft", "iptables"):
-            return ExecResult(1, "", "", cmd)  # فایروال دیگری فعال نیست
+        if cmd[:3] == ["nft", "list", "ruleset"]:
+            if nft_text:
+                return ExecResult(0, nft_text, "", cmd)
+            return ExecResult(1, "", "permission denied", cmd)
+        if cmd[:2] == ["iptables", "-S"]:
+            if ipt_text:
+                return ExecResult(0, ipt_text, "", cmd)
+            return ExecResult(1, "", "permission denied", cmd)
+        if cmd == ["iptables", "-V"]:
+            return ExecResult(0, "iptables v1.8.9 (nf_tables)\n", "", cmd)
         if cmd[:3] == ["ufw", "--force", "enable"]:
             if enable_fails:
                 raise HemExecError(ExecResult(1, "", "enable failed", cmd))
@@ -58,165 +96,378 @@ def _fake_run_factory(ss_text: str, *, enable_fails=False, commands=None):
     return fake_run
 
 
-def _setup_firewall_mocks(monkeypatch, ss_text, *, enable_fails=False):
-    commands: list[list] = []
-    monkeypatch.setattr(firewall, "run", _fake_run_factory(ss_text, enable_fails=enable_fails, commands=commands))
-    monkeypatch.setattr(firewall, "which", lambda name: "/usr/sbin/ufw" if name == "ufw" else None)
-    return commands
-
-
-# ─── (الف) شکست فعال‌سازی → مشکل، نه موفقیت ────────────────────────────
-
-def test_enable_failure_raises_not_success(tmp_path, monkeypatch, capsys):
+def _setup(monkeypatch, tmp_path, ss_text=_SS_CLEAN, *, nft_text="", ipt_text="",
+           ufw_installed=True, enable_fails=False, ufw_status_text="Status: inactive\n"):
+    """mock کامل run/which + مسیرهای C به tmp — هیچ فایل واقعی نوشته نمی‌شود."""
     monkeypatch.setattr(C, "BACKUP_DIR", str(tmp_path / "backups"))
-    commands = _setup_firewall_mocks(monkeypatch, _SS_CLEAN, enable_fails=True)
-    state = {}
+    monkeypatch.setattr(C, "LOG_DIR", str(tmp_path / "logs"))
+    commands: list[tuple[list, bool]] = []
+    now_installed: set[str] = set()  # بسته‌هایی که «نصب» شبیه‌سازی شده‌اند
 
-    with pytest.raises(NeedsActionError) as excinfo:
-        firewall.firewall_setup(22, derper_enabled=False, dry_run=False, state=state)
-    assert "فعال‌سازی ufw ناموفق بود" in str(excinfo.value)
-    # قواعد تلاش‌شده ثبت شده‌اند تا uninstall/rollback بداند چه پاک کند
-    assert state["firewall_rules_added"] == ["22/tcp", "80/tcp", "443/tcp"]
-    # فرمان enable واقعاً اجرا شده (نتیجه‌اش دیگر نادیده گرفته نمی‌شود)
-    assert ["ufw", "--force", "enable"] in commands
+    def fake_which(name):
+        if name == "ufw":
+            if "ufw" in now_installed or ufw_installed:
+                return "/usr/sbin/ufw"
+            return None
+        if name in ("nft", "iptables"):
+            return None  # بدون nft/iptables → تحلیل از متن شبیه‌سازی‌شده
+        return None
 
+    monkeypatch.setattr(firewall, "run", _fake_run_factory(
+        ss_text, nft_text=nft_text, ipt_text=ipt_text,
+        enable_fails=enable_fails, ufw_status_text=ufw_status_text, commands=commands,
+    ))
+    monkeypatch.setattr(firewall, "which", fake_which)
+    # نصب بستهٔ ufw — شبیه‌سازی: نصب واقعی نمی‌شود ولی مثل واقعیت، «ufw»
+    # بعدش موجود می‌شود (which دیگر None نمی‌دهد).
+    def fake_apt_install(names, dry_run=False, timeout=1800, **kw):
+        commands.append((["apt-get", "install", "-y", *names], dry_run))
+        if not dry_run:
+            now_installed.update(str(n) for n in names)
+        class _R:  # noqa: D401 — شبیه‌سازی ExecResult
+            returncode, stdout, stderr, cmd = 0, "", "", names
+        return _R()
 
-# ─── (ب) سرویس بیرونی ناشناس + غیرتعاملی → توقف کامل ────────────────────
+    monkeypatch.setattr(firewall.packages, "apt_install", fake_apt_install)
 
-def test_risky_service_noninteractive_stops(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(C, "BACKUP_DIR", str(tmp_path / "backups"))
-    commands = _setup_firewall_mocks(monkeypatch, _SS_RISKY)
-    monkeypatch.setattr(prompts, "_NON_INTERACTIVE", True)
-
-    with pytest.raises(NeedsActionError) as excinfo:
-        firewall.firewall_setup(22, derper_enabled=False, dry_run=False, state={})
-    msg = str(excinfo.value)
-    assert "custom-svc" in msg, "نام فرایند باید در پیام باشد"
-    assert "8443" in msg, "پورت باید در پیام باشد"
-    # هیچ قاعده‌ای اضافه نشده و فعال‌سازی انجام نشده
-    assert not any(cmd[:2] == ["ufw", "allow"] for cmd in commands)
-    assert ["ufw", "--force", "enable"] not in commands
-    out = capsys.readouterr().out
-    assert "custom-svc" in out and "8443" in out  # هشدار فارسی با فرایند+پورت
-
-
-# ─── (ج) تعاملی: انتخاب لغو → فایروال فعال نمی‌شود ──────────────────────
-
-def test_risky_service_interactive_cancel_aborts(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(C, "BACKUP_DIR", str(tmp_path / "backups"))
-    commands = _setup_firewall_mocks(monkeypatch, _SS_RISKY)
-    monkeypatch.setattr(prompts, "_NON_INTERACTIVE", False)
-    choices_seen = []
-    monkeypatch.setattr(
-        firewall, "select",
-        lambda prompt, opts: choices_seen.append(opts) or "cancel",
+    # فرمان‌های فقط-خواندنیِ مجاز — بازرسی وضعیت، نه تغییر (حتی در dry-run
+    # این‌ها واقعاً اجرا می‌شوند چون عارضه‌ای ندارند و مبنای تحلیل‌اند).
+    _READONLY = (
+        ("nft", "list"), ("iptables", "-S"), ("iptables", "-V"), ("ip6tables",),
+        ("ufw", "status"), ("ss",), ("dpkg-query",), ("firewall-cmd",),
     )
 
-    added, problem = firewall.firewall_setup(22, derper_enabled=False, dry_run=False, state={})
-    assert added == []
-    assert problem and "لغو" in problem
-    # گزینه‌های انتخاب: لغو (پیش‌فرض) و ادامه با شرح صریح قطع‌شدن
-    assert choices_seen, "باید select با گزینهٔ ادامه/لغو پرسیده شود"
-    labels = [label for _key, label in choices_seen[0]]
-    assert any("لغو" in label for label in labels)
-    assert any("قطع" in label for label in labels)
-    # هیچ تغییری اعمال نشد
-    assert not any(cmd[:2] == ["ufw", "allow"] for cmd in commands)
-    assert ["ufw", "--force", "enable"] not in commands
+    def _is_readonly(cmd):
+        return any(tuple(cmd[:len(p)]) == p for p in _READONLY)
+
+    def _mutating():
+        """فرمان‌های جهش‌دهندهٔ اجراشده (بدون dry_run و فقط-خواندنی نبودن)."""
+        return [c for c, dr in commands if not dr and not _is_readonly(c)]
+
+    return commands, _mutating
 
 
-def test_risky_service_interactive_continue_proceeds(tmp_path, monkeypatch, capsys):
-    """رضایت صریح «ادامه» → قواعد اضافه و فعال‌سازی انجام می‌شود (مسیر مجاز)."""
-    monkeypatch.setattr(C, "BACKUP_DIR", str(tmp_path / "backups"))
-    commands = _setup_firewall_mocks(monkeypatch, _SS_RISKY)
+def _set_facts(monkeypatch, **kw):
+    """تصویر فایروال را مستقیم جای‌گذاری می‌کند (جای inspect_firewall)."""
+    base = dict(ufw="inactive", nft_seen=True, input_policy_v4="accept",
+                input_policy_v6="accept", input_drop_rules=0)
+    base.update(kw)
+    facts = firewall.FirewallFacts(**base)
+    monkeypatch.setattr(firewall, "inspect_firewall", lambda: facts)
+    return facts
+
+
+# ═══════════ سیاست A: مدیریت با UFW ═══════════
+
+def test_policy_ufw_cleanserver_installs_rules_enables(tmp_path, monkeypatch, capsys):
+    """سناریو ۱/۸: بدون فایروال محدودکننده → نصب ufw (اگر نباشد)، اول SSH،
+    قواعد، فعال‌سازی؛ ports_open=True."""
+    commands, mutating = _setup(monkeypatch, tmp_path, ufw_installed=False)
+    _set_facts(monkeypatch, ufw="not-installed", nft_seen=False,
+               input_policy_v4="unknown")
+    state = {}
+    r = firewall.configure_firewall(22, derper_enabled=True, policy="ufw",
+                                    dry_run=False, state=state,
+                                    simulate_installed=set())
+    assert r.outcome == "managed" and r.pending_action is False
+    assert r.rules_added == ["22/tcp", "80/tcp", "443/tcp", "3478/udp"]
+    assert r.ports_open is True
+    assert state["firewall"]["ports"]["443/tcp"] == "allowed-by-hem"
+    # اولِ اول SSH — ترتیب قواعد
+    allows = [c for c, dr in commands if c[:2] == ["ufw", "allow"] and not dr]
+    assert allows[0] == ["ufw", "allow", "22/tcp", "comment", "SSH (hem)"]
+    assert ["ufw", "--force", "enable"] in [c for c, dr in commands if not dr]
+
+
+def test_policy_ufw_idempotent_rerun_ufw_active(tmp_path, monkeypatch):
+    """سناریو ۱۶: اجرای مجدد با ufw فعال → قواعد مجدد (idempotent)؛ فعال‌سازی
+    مجدد نمی‌شود؛ هیچ حذفی نیست؛ قواعد موجود کاربر پاک نمی‌شوند."""
+    commands, mutating = _setup(monkeypatch, tmp_path, ufw_installed=True,
+                      ufw_status_text="Status: active\n")
+    _set_facts(monkeypatch, ufw="active")
+    r = firewall.configure_firewall(22, derper_enabled=False, policy="ufw",
+                                    dry_run=False, state={})
+    assert r.outcome == "managed" and r.ports_open is True
+    assert ["ufw", "--force", "enable"] not in [c for c, dr in commands if not dr]
+    assert not any(c[:2] == ["ufw", "delete"] for c, dr in commands)
+    # ufw نصب است → هیچ apt نصبی برنامه‌ریزی نمی‌شود
+    assert not any(c[:2] == ["apt-get", "install"] for c, dr in commands)
+
+
+def test_enable_failure_rolls_back_rules_and_defers(tmp_path, monkeypatch):
+    """شکست فعال‌سازی: قواعد خودمان rollback؛ pending_action — «عملیات فایروال»
+    شکست می‌خورد ولی نتیجه «اقدام پس از نصب» است نه توقف نصب."""
+    commands, mutating = _setup(monkeypatch, tmp_path, enable_fails=True)
+    _set_facts(monkeypatch)
+    state = {}
+    r = firewall.configure_firewall(22, derper_enabled=False, policy="ufw",
+                                    dry_run=False, state=state)
+    assert r.outcome == "preserved" and r.pending_action is True
+    assert r.ports_open is False
+    # قواعد افزوده‌شدهٔ همین اجرا حذف شدند (rollback)
+    deletes = [c for c, dr in commands if c[:2] == ["ufw", "delete"] and not dr]
+    assert deletes == [["ufw", "delete", "allow", "22/tcp"],
+                       ["ufw", "delete", "allow", "80/tcp"],
+                       ["ufw", "delete", "allow", "443/tcp"]]
+
+
+def test_risky_service_noninteractive_defers_not_blocks(tmp_path, monkeypatch, capsys):
+    """اصلاح ۴.۶ در پوستهٔ جدید: سرویس ناشناس + غیرتعاملی → فعال‌سازی انجام
+    نمی‌شود (بدون قطع بی‌صدای سرویس) و به اقدام دستی سپرده می‌شود؛ نصب
+    ادامه می‌یابد — نه NeedsActionError، نه هیچ قاعدهٔ نیمه‌کاره."""
+    commands, mutating = _setup(monkeypatch, tmp_path, ss_text=_SS_RISKY)
+    _set_facts(monkeypatch)
+    monkeypatch.setattr(prompts, "_NON_INTERACTIVE", True)
+    r = firewall.configure_firewall(22, derper_enabled=False, policy="ufw",
+                                    dry_run=False, state={})
+    assert r.pending_action is True and r.outcome == "preserved"
+    assert not any(c[:2] == ["ufw", "allow"] for c, dr in commands if not dr)
+    assert ["ufw", "--force", "enable"] not in [c for c, dr in commands if not dr]
+    out = capsys.readouterr().out
+    assert "custom-svc" in out and "8443" in out
+    # پیام تعویق صریح است
+    assert r.pending_reasons and "فعال‌سازی UFW انجام نشد" in r.pending_reasons[0]
+
+
+def test_risky_service_interactive_continue_proceeds(tmp_path, monkeypatch):
+    commands, mutating = _setup(monkeypatch, tmp_path, ss_text=_SS_RISKY)
+    _set_facts(monkeypatch)
     monkeypatch.setattr(prompts, "_NON_INTERACTIVE", False)
     monkeypatch.setattr(firewall, "select", lambda prompt, opts: "continue")
-
     state = {}
-    added, problem = firewall.firewall_setup(22, derper_enabled=True, dry_run=False, state=state)
-    assert problem is None
-    assert added == ["22/tcp", "80/tcp", "443/tcp", "3478/udp"]
-    assert ["ufw", "--force", "enable"] in commands
+    r = firewall.configure_firewall(22, derper_enabled=True, policy="ufw",
+                                    dry_run=False, state=state)
+    assert r.outcome == "managed" and r.pending_action is False
+    assert r.rules_added == ["22/tcp", "80/tcp", "443/tcp", "3478/udp"]
+    assert ["ufw", "--force", "enable"] in [c for c, dr in commands if not dr]
     assert state["firewall_enabled_by_hem"] is True
 
 
-def test_loopback_and_allowed_ports_do_not_block(tmp_path, monkeypatch, capsys):
-    """سرویس روی loopback (postgres:5432) و پورت‌های مجاز هشدار/توقف نمی‌دهند."""
-    monkeypatch.setattr(C, "BACKUP_DIR", str(tmp_path / "backups"))
-    _setup_firewall_mocks(monkeypatch, _SS_CLEAN)
-    monkeypatch.setattr(prompts, "_NON_INTERACTIVE", True)  # حتی غیرتعاملی
+def test_risky_service_interactive_cancel_preserves(tmp_path, monkeypatch):
+    """لغوی کاربر = حفظ وضع موجود — بدون هیچ تغییری، با اقدام دستی."""
+    commands, mutating = _setup(monkeypatch, tmp_path, ss_text=_SS_RISKY)
+    _set_facts(monkeypatch)
+    monkeypatch.setattr(prompts, "_NON_INTERACTIVE", False)
+    monkeypatch.setattr(firewall, "select", lambda prompt, opts: "cancel")
+    r = firewall.configure_firewall(22, derper_enabled=False, policy="ufw",
+                                    dry_run=False, state={})
+    assert r.pending_action is True
+    assert not any(c[:2] == ["ufw", "allow"] for c, dr in commands if not dr)
 
-    added, problem = firewall.firewall_setup(22, derper_enabled=True, dry_run=False, state={})
-    assert problem is None
-    assert "3478/udp" in added
+
+def test_loopback_and_allowed_ports_do_not_block(tmp_path, monkeypatch, capsys):
+    commands, mutating = _setup(monkeypatch, tmp_path)
+    _set_facts(monkeypatch)
+    monkeypatch.setattr(prompts, "_NON_INTERACTIVE", True)
+    r = firewall.configure_firewall(22, derper_enabled=True, policy="ufw",
+                                    dry_run=False, state={})
+    assert r.outcome == "managed" and "3478/udp" in r.rules_added
     out = capsys.readouterr().out
     assert "postgres" not in out and "5432" not in out
 
 
-# ─── (د) فایل snapshot با قواعد + پورت‌ها ───────────────────────────────
+# ═══════════ سیاست A: فایروال خارجی محدودکننده ═══════════
 
-def test_snapshot_file_written_with_rules_and_ports(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(C, "BACKUP_DIR", str(tmp_path / "backups"))
-    _setup_firewall_mocks(monkeypatch, _SS_CLEAN)
+def test_foreign_restrictive_firewall_preserved_not_blocked(tmp_path, monkeypatch, capsys):
+    """هستهٔ گزارش کاربر: Debian 12 + فایروال خارجی محدودکننده → حفظ کامل؛
+    هیچ فرمان تغییر (ufw/نصب/enable) اجرا نمی‌شود؛ pending_action؛ دستورالعمل
+    متناسب؛ NOT NeedsActionError."""
+    commands, mutating = _setup(monkeypatch, tmp_path, nft_text=_NFT_RESTRICTIVE)
+    # بازرسی واقعی روی متن شبیه‌سازی‌شدهٔ nft — مسیر کامل inspect را می‌سنجد
+    monkeypatch.setattr(firewall, "which", lambda name: {
+        "ufw": "/usr/sbin/ufw", "nft": "/usr/sbin/nft"}.get(name))
+    monkeypatch.setattr(firewall, "ufw_status", lambda: "inactive")
+    r = firewall.configure_firewall(22, derper_enabled=True, policy="ufw",
+                                    dry_run=False, state={})
+    assert r.outcome == "preserved" and r.pending_action is True
+    assert r.ports_open is False
+    # هیچ فرمان جهش‌دهنده‌ای اجرا نشد
+    assert not any(c[:2] == ["ufw", "allow"] for c, dr in commands)
+    assert not any(c[:2] == ["ufw", "--force"] for c, dr in commands)
+    assert not any(c[:2] == ["apt-get"] for c, dr in commands)
+    # دستورالعمل: پورت‌های لازم + راهنمای nftables (نه حذف قواعد)
+    joined = "\n".join(r.manual_instructions)
+    assert "22/tcp" in joined and "80/tcp" in joined and "443/tcp" in joined and "3478/udp" in joined
+    assert "nftables" in joined
+    out = capsys.readouterr().out
+    assert "drop" in out or "محدودکننده" in out
 
+
+def test_foreign_open_nftables_allows_ufw_management(tmp_path, monkeypatch):
+    """سناریو ۲: Debian 12 + nftables با INPUT accept (و Docker در FORWARD) →
+    اشتباهِ قدیم (تشخیص فایروال فعال) دیگر رخ نمی‌دهد؛ مسیر UFW می‌رود."""
+    commands, mutating = _setup(monkeypatch, tmp_path, nft_text=_NFT_OPEN)
+    monkeypatch.setattr(firewall, "which", lambda name: {
+        "ufw": "/usr/sbin/ufw", "nft": "/usr/sbin/nft"}.get(name))
+    monkeypatch.setattr(firewall, "ufw_status", lambda: "inactive")
+    r = firewall.configure_firewall(22, derper_enabled=False, policy="ufw",
+                                    dry_run=False, state={})
+    assert r.outcome == "managed"
+    assert ["ufw", "--force", "enable"] in [c for c, dr in commands if not dr]
+
+
+# ═══════════ سیاست B: keep ═══════════
+
+def test_policy_keep_restrictive_reports_without_touching(tmp_path, monkeypatch):
+    """سناریو ۹: انتخاب حفظ فایروال موجود → صفر فرمانِ تغییر؛ pending با تحلیل.
+    (فرمان‌های فقط-خواندنیِ بازرسی مجازند — «تغییر» ممنوع است.)"""
+    commands, mutating = _setup(monkeypatch, tmp_path, nft_text=_NFT_RESTRICTIVE)
+    monkeypatch.setattr(firewall, "which", lambda name: {
+        "ufw": "/usr/sbin/ufw", "nft": "/usr/sbin/nft"}.get(name))
+    monkeypatch.setattr(firewall, "ufw_status", lambda: "inactive")
+    r = firewall.configure_firewall(22, derper_enabled=True, policy="keep",
+                                    dry_run=False, state={})
+    assert r.outcome == "preserved" and r.pending_action is True
+    assert mutating() == []  # هیچ فرمان جهش‌دهنده‌ای اجرا نشد
+    assert not any(c[:2] in (["ufw", "allow"], ["apt-get", "install"]) for c, dr in commands)
+    assert r.port_status["3478/udp"] == "unknown"
+
+
+def test_policy_keep_open_reports_ports_open_by_analysis(tmp_path, monkeypatch):
+    commands, mutating = _setup(monkeypatch, tmp_path)
+    _set_facts(monkeypatch)
+    r = firewall.configure_firewall(22, derper_enabled=False, policy="keep",
+                                    dry_run=False, state={})
+    assert r.pending_action is False and r.ports_open is True
+    assert r.port_status["443/tcp"] == "open-by-analysis"
+    assert commands == []
+
+
+# ═══════════ سیاست C: unmanaged ═══════════
+
+def test_policy_unmanaged_never_touches_never_claims(tmp_path, monkeypatch):
+    """سیاست C: بدون فایروال محدودکننده هم → هیچ ادعای بازبودن؛ با فایروال
+    محدودکننده → همان؛ همیشه صفر فرمان."""
+    commands, mutating = _setup(monkeypatch, tmp_path)
+    _set_facts(monkeypatch)
+    r = firewall.configure_firewall(22, derper_enabled=True, policy="unmanaged",
+                                    dry_run=False, state={})
+    assert r.outcome == "unmanaged" and r.pending_action is True
+    assert r.ports_open is False
+    assert commands == []
+    assert set(r.port_status.values()) == {"unverified"}
+    assert r.port_status == {"22/tcp": "unverified", "80/tcp": "unverified",
+                              "443/tcp": "unverified", "3478/udp": "unverified"}
+
+
+# ═══════════ dry-run: بدون هیچ عارضه‌ای ═══════════
+
+def test_dry_run_no_snapshot_file_only_planned_path(tmp_path, monkeypatch, capsys):
+    """سناریو ۱۳: در dry-run هیچ فایلی نوشته نمی‌شود؛ فقط مسیر آینده اعلام
+    می‌شود؛ پوشهٔ BACKUP_DIR هم ساخته نمی‌شود."""
+    _setup(monkeypatch, tmp_path)
+    _set_facts(monkeypatch)
     state = {}
-    firewall.firewall_setup(22, derper_enabled=False, dry_run=False, state=state)
+    r = firewall.configure_firewall(22, derper_enabled=False, policy="ufw",
+                                    dry_run=True, state=state)
+    out = capsys.readouterr().out
+    backups = tmp_path / "backups"
+    assert not backups.exists(), "در dry-run پوشهٔ backups نباید ساخته شود"
+    assert "[dry-run]" in out and "firewall-snapshot" in out
+    assert "planned_file" in state["firewall_snapshot"]
+    assert "file" not in state["firewall_snapshot"]
+    assert r.outcome == "managed"
 
+
+def test_dry_run_no_duplicate_ufw_install_with_simulate_installed(tmp_path, monkeypatch, capsys):
+    """سناریو ۱۴: گام بسته‌ها قبلاً ufw را برنامه‌ریزی کرده (simulate_installed)
+    → گام فایروال دوباره apt install ufw برنامه‌ریزی نمی‌کند."""
+    commands, mutating = _setup(monkeypatch, tmp_path, ufw_installed=False)
+    _set_facts(monkeypatch, ufw="not-installed", nft_seen=False,
+               input_policy_v4="unknown")
+    firewall.configure_firewall(22, derper_enabled=False, policy="ufw",
+                                dry_run=True, state={},
+                                simulate_installed={"ufw"})
+    apt_plans = [c for c, dr in commands if c[:2] == ["apt-get", "install"]]
+    assert apt_plans == [], "ufw قبلاً برنامه‌ریزی شده بود — نباید دوباره برنامه‌ریزی شود"
+    # قواعد و فعال‌سازی برنامه‌ریزی می‌شوند (dry_run=True)
+    assert all(dr for c, dr in commands if c[:2] == ["ufw", "allow"])
+    assert any(c[:3] == ["ufw", "--force", "enable"] and dr for c, dr in commands)
+
+
+def test_dry_run_without_simulate_plans_ufw_once(tmp_path, monkeypatch, capsys):
+    """اگر گام بسته‌ها ufw را برنامه‌ریزی نکرده باشد (مثلاً resume)، گام
+    فایروال همان یک‌بار آن را «اعلام» می‌کند — نه اجرای apt و نه تکرار."""
+    commands, mutating = _setup(monkeypatch, tmp_path, ufw_installed=False)
+    _set_facts(monkeypatch, ufw="not-installed", nft_seen=False,
+               input_policy_v4="unknown")
+    state = {}
+    firewall.configure_firewall(22, derper_enabled=False, policy="ufw",
+                                dry_run=True, state=state, simulate_installed=set())
+    out = capsys.readouterr().out
+    # هیچ apt واقعی/شبیهازی اجرا نشد؛ فقط اعلام برنامه (گام ۹ صادرکنندهٔ
+    # فرمان dry-run مربوط به نصب ufw است — نه اینجا)
+    assert not any(c[:2] == ["apt-get", "install"] for c, dr in commands)
+    assert mutating() == []
+    assert "ufw" in out  # برنامهٔ نصب ufw اعلام شد
+    # نصب ufw فقط یک‌بار در اقدامات ثبت شد (نه دوبار)
+    assert state["firewall"]["actions"].count("نصب بستهٔ ufw (apt)") == 1
+
+
+def test_real_run_snapshot_file_written_with_rules_and_ports(tmp_path, monkeypatch):
+    """اصلاح ۴.۶ در نصب واقعی حفظ شد: فایل snapshot با ۰۶۰۰ + ثبت در state."""
+    commands, mutating = _setup(monkeypatch, tmp_path)
+    _set_facts(monkeypatch)
+    state = {}
+    firewall.configure_firewall(22, derper_enabled=False, policy="ufw",
+                                dry_run=False, state=state)
     snap_dir = tmp_path / "backups" / "firewall"
     files = list(snap_dir.glob("firewall-snapshot-*.txt"))
     assert files, "فایل snapshot باید در BACKUP_DIR/firewall نوشته شود"
     content = files[0].read_text(encoding="utf-8")
-    assert "Status: inactive" in content, "متن ufw status verbose باید ذخیره شود"
-    assert "0.0.0.0:22" in content and "sshd" in content, "خروجی ss با فرایندها باید ذخیره شود"
-    assert (files[0].stat().st_mode & 0o777) == 0o600, "دسترسی فایل باید ۰۶۰۰ باشد"
-    # در state هم ثبت شده است
+    assert "Status: inactive" in content
+    assert "0.0.0.0:22" in content and "sshd" in content
+    assert (files[0].stat().st_mode & 0o777) == 0o600
     snap = state["firewall_snapshot"]
-    assert "Status: inactive" in snap["ufw_status_verbose"]
-    assert "0.0.0.0:22" in snap["ss_tulpn"]
     assert snap["file"] == str(files[0])
 
 
-# ─── (هـ) rollback فقط کارهای خودمان را برمی‌گرداند ──────────────────────
+# ═══════════ rollback (اصلاح ۴.۶) ═══════════
 
 def test_firewall_rollback_removes_rules_and_disables(tmp_path, monkeypatch):
-    commands = _setup_firewall_mocks(monkeypatch, _SS_CLEAN)
+    commands, mutating = _setup(monkeypatch, tmp_path)
     state = {
         "firewall_rules_added": ["22/tcp", "80/tcp", "443/tcp"],
         "firewall_enabled_by_hem": True,
     }
     removed, disabled = firewall.firewall_rollback(state)
-    assert removed == 3
-    assert disabled is True
-    # فقط قواعد خودمان — با ترتیب delete allow
-    deletes = [cmd for cmd in commands if cmd[:2] == ["ufw", "delete"]]
+    assert removed == 3 and disabled is True
+    deletes = [c for c, dr in commands if c[:2] == ["ufw", "delete"]]
     assert deletes == [
         ["ufw", "delete", "allow", "22/tcp"],
         ["ufw", "delete", "allow", "80/tcp"],
         ["ufw", "delete", "allow", "443/tcp"],
     ]
-    assert ["ufw", "--force", "disable"] in commands, "ufw که خودمان فعال کردیم باید غیرفعال شود"
+    assert ["ufw", "--force", "disable"] in [c for c, dr in commands]
 
 
 def test_firewall_rollback_without_enable_keeps_ufw(tmp_path, monkeypatch):
-    """اگر خودمان فعال نکرده باشیم → rollback فقط قواعد را حذف می‌کند."""
-    commands = _setup_firewall_mocks(monkeypatch, _SS_CLEAN)
+    commands, mutating = _setup(monkeypatch, tmp_path)
     state = {"firewall_rules_added": ["22/tcp"]}
     removed, disabled = firewall.firewall_rollback(state)
-    assert removed == 1
-    assert disabled is False
-    assert ["ufw", "--force", "disable"] not in commands
+    assert removed == 1 and disabled is False
+    assert ["ufw", "--force", "disable"] not in [c for c, dr in commands]
 
 
 def test_parse_ss_listeners_shapes():
-    """پارس ss: تورفتگی/پیشوند IPv6 و استخراج فرایند."""
     listeners = firewall.parse_ss_listeners(_SS_RISKY)
     by_port = {ln.port: ln for ln in listeners}
     assert by_port[22].process == "sshd"
-    assert by_port[22].bind == "0.0.0.0"
-    assert by_port[5432].bind == "127.0.0.1"  # loopback
+    assert by_port[5432].bind == "127.0.0.1"
     assert by_port[8443].process == "custom-svc"
     assert by_port[3478].proto == "udp"
 
-    ipv6 = "tcp   LISTEN 0 128 [::]:9090 [::]:* users:((\"headscale\",pid=1,fd=7))"
+    ipv6 = 'tcp   LISTEN 0 128 [::]:9090 [::]:* users:(("headscale",pid=1,fd=7))'
     parsed = firewall.parse_ss_listeners(ipv6)
     assert parsed[0].bind == "::" and parsed[0].port == 9090
+
+
+def test_ssh_port_unknown_defers_with_instructions(tmp_path, monkeypatch):
+    """بدون پورت SSH مطمئن → فعال‌سازی انجام نمی‌شود (خطر قفل‌شدن) اما
+    pending_action است، نه شکست نصب."""
+    commands, mutating = _setup(monkeypatch, tmp_path)
+    _set_facts(monkeypatch)
+    r = firewall.configure_firewall(None, derper_enabled=False, policy="ufw",
+                                    dry_run=False, state={})
+    assert r.pending_action is True and r.ports_open is False
+    assert not any(c[:2] == ["ufw", "allow"] for c, dr in commands if not dr)

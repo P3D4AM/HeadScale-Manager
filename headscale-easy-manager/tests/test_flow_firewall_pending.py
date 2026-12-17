@@ -1,0 +1,305 @@
+"""تست‌های سطح جریان — توقف‌نشدن نصب در گام ۱۳ و وضعیت نهایی صادقانه.
+
+سناریوها (تسک Debian 12):
+  * (۱۰) فایروال خارجی محدودکننده → گام ۱۳ pending_action؛ گام‌های ۱۴–۱۷
+    اجرا می‌شوند؛ وضعیت نهایی pending_verification (نه partial_failure)؛
+    کد خروج ۴ (نه ۱).
+  * (۱۱) پورت‌های تأییدنشده → هرگز full_success؛ استثنای دقیق: پروب بیرونی
+    HTTPS همهٔ پورت‌های لازم (بدون DERP) را واقعاً تأیید کرده → full_success.
+  * (۱۲) DNS نامعتبر + فایروال نیازمند اقدام → هر دو علت مستقل و شفاف.
+  * رگرسیون مسیر سالم: مدیریت با UFW موفق + HTTPS تأییدشده → full_success.
+
+این تست‌ها جریان «واقعی» (غیر dry-run) را با همهٔ عوارض جانبی ماک‌شده اجرا
+می‌کنند تا منطق وضعیت نهایی و ادامهٔ گام‌ها واقعاً از همان کد نصب عبور کند.
+"""
+
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from hem import constants as C  # noqa: E402
+from hem.installer import flow as flowmod  # noqa: E402
+from hem.installer.answers import load_from_file  # noqa: E402
+from hem.system import firewall as fw  # noqa: E402
+
+_GOOD_CONF = """\
+domain: flow.example.com
+magic_dns_base: ts.flow.example.com
+headscale_version: "0.29.5"
+caddy_mode: reuse
+embedded_derp: {derp}
+firewall_policy: {policy}
+ssh_port: "22"
+first_user: admin
+acme_email: ""
+"""
+
+
+# ═══════════ harness: جریان کامل با همهٔ عوارض ماک‌شده ═══════════
+
+
+def _facts_restrictive():
+    return fw.FirewallFacts(
+        ufw="inactive", firewalld="inactive", iptables_backend="",
+        input_policy_v4="accept", input_policy_v6="accept",
+        input_drop_rules=3, nft_seen=True,
+    )
+
+
+def _facts_clean():
+    return fw.FirewallFacts(
+        ufw="inactive", firewalld="inactive", iptables_backend="",
+        input_policy_v4="accept", input_policy_v6="accept",
+        input_drop_rules=0, nft_seen=False,
+    )
+
+
+@pytest.fixture()
+def flow_env(tmp_path, monkeypatch):
+    """محیط نصبِ کاملاً ماک‌شده — هیچ دستور سیستمی واقعی اجرا نمی‌شود.
+
+    خروجی: تابع build(dry_run, policy, **over) که یک InstallFlow آماده برمی‌گرداند.
+    """
+    # مسیرهای حساس → tmp
+    monkeypatch.setattr(C, "STATE_FILE", str(tmp_path / "state.json"))
+    monkeypatch.setattr(C, "ANSWERS_FILE", str(tmp_path / "answers.yaml"))
+    monkeypatch.setattr(C, "LOG_DIR", str(tmp_path / "logs"))
+    monkeypatch.setattr(C, "BACKUP_DIR", str(tmp_path / "backups"))
+    monkeypatch.setattr(C, "HEADSCALE_CONFIG_PATH", str(tmp_path / "config.yaml"))
+    monkeypatch.setattr(C, "CADDYFILE_PATH", str(tmp_path / "Caddyfile"))
+
+    # پیش‌نیازها/شبکه
+    from hem.network import dnscheck
+    from hem.network import ips as net_ips
+    from hem.system import preflight, services
+
+    # جریانِ «واقعی» بدون root اجرا نمی‌شود — در تست، root بودن شبیه‌سازی
+    # می‌شود (همهٔ عوارض جانبی ماک‌شده‌اند؛ هیچ دستور سیستمی واقعی اجرا نمی‌شود)
+    monkeypatch.setattr(flowmod, "is_root", lambda: True)
+    monkeypatch.setattr(
+        preflight, "run_preflight",
+        lambda: SimpleNamespace(ok=True, render=lambda: "پیش‌نیازها OK"),
+    )
+    monkeypatch.setattr(net_ips, "server_addresses", lambda: (["203.0.113.10"], []))
+    monkeypatch.setattr(net_ips, "public_ip_from_api", lambda: "203.0.113.10")
+
+    # بسته‌ها
+    from hem.system import packages as pkgs
+    monkeypatch.setattr(pkgs, "apt_update", lambda **kw: None)
+    monkeypatch.setattr(pkgs, "apt_install", lambda names, **kw: None)
+
+    # headscale
+    from hem.headscale import installer as hs_installer
+    monkeypatch.setattr(hs_installer, "is_installed", lambda: False)
+    monkeypatch.setattr(hs_installer, "current_version", lambda: "0.29.5")
+    monkeypatch.setattr(hs_installer, "_arch", lambda: "amd64")
+    monkeypatch.setattr(hs_installer, "resolve_target_version",
+                        lambda v=None: ("0.29.5", "f" * 64))
+    monkeypatch.setattr(hs_installer, "download", lambda url, dest, expected_sha256=None: None)
+    monkeypatch.setattr(hs_installer, "install_deb", lambda p: None)
+
+    # پیکربندی headscale — flow این‌ها را «از» ماژول ایمپورت کرده؛ باید در
+    # فضای‌نام خود flow پچ شوند تا واقعاً اعمال شوند
+    monkeypatch.setattr(flowmod, "write_config", lambda path, content, dry_run=False: None)
+    monkeypatch.setattr(flowmod, "validate_config", lambda dry_run=False: (True, "ok"))
+
+    # caddy (reuse)
+    from hem.proxy import caddy
+    monkeypatch.setattr(caddy, "caddy_installed", lambda: True)
+    monkeypatch.setattr(caddy, "get_caddyfile_path", lambda: C.CADDYFILE_PATH)
+    monkeypatch.setattr(caddy, "backup_caddyfile",
+                        lambda path, dry_run=False: str(tmp_path / "caddy.bak"))
+    monkeypatch.setattr(caddy, "inject_site_block",
+                        lambda domain, path, dry_run=False: True)
+    monkeypatch.setattr(caddy, "validate_caddy", lambda path, dry_run=False: (True, "ok"))
+    monkeypatch.setattr(caddy, "reload_caddy", lambda: None)
+
+    # سرویس‌ها
+    monkeypatch.setattr(services, "daemon_reload", lambda dry_run=False: None)
+    monkeypatch.setattr(services, "systemctl", lambda action, unit, dry_run=False: None)
+    monkeypatch.setattr(services, "service_active", lambda unit: True)
+    monkeypatch.setattr(services, "wait_healthy", lambda unit, timeout=60: True)
+    monkeypatch.setattr(services, "journal_logs", lambda unit, lines=20: [])
+
+    # سلامت headscale
+    from hem.headscale import ctl
+    monkeypatch.setattr(ctl, "health", lambda: "healthy")
+    monkeypatch.setattr(ctl, "users_list", lambda: [])
+    monkeypatch.setattr(ctl, "users_create", lambda name: None)
+
+    # فایروال — بازرسی ماک‌شده؛ فرمان‌های ufw ثبت و موفق
+    executed: list[list] = []
+
+    def fake_run(cmd, check=True, timeout=None, dry_run=False, env=None, **kw):
+        executed.append(list(cmd))
+        from hem.core.exec import ExecResult
+        out = {"status": "Status: active\n"}.get(" ".join(cmd[:2]), "Rule added\n")
+        return ExecResult(0, out, "", list(cmd))
+
+    monkeypatch.setattr(fw, "run", fake_run)
+    monkeypatch.setattr(fw, "which", lambda name: "/usr/sbin/ufw" if name == "ufw" else None)
+    monkeypatch.setattr(fw, "ufw_status", lambda: "inactive")
+    monkeypatch.setattr(fw, "_snapshot_text", lambda: ("Status: inactive", ""))
+
+    def build(policy="ufw", derp=True, facts=None, https_ok=True, dns_ok=True,
+              dry_run=False, risky_ss="", local_ok=True):
+        conf = tmp_path / f"conf-{policy}-{derp}-{dns_ok}-{https_ok}-{local_ok}.yaml"
+        conf.write_text(
+            _GOOD_CONF.format(derp="true" if derp else "false", policy=policy),
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(
+            fw, "inspect_firewall", lambda: facts if facts is not None else _facts_clean()
+        )
+        if risky_ss:
+            monkeypatch.setattr(fw, "_snapshot_text", lambda: ("Status: inactive", risky_ss))
+        from hem.network import dnscheck as dns
+        monkeypatch.setattr(
+            dns, "check_domain",
+            lambda domain, ips: SimpleNamespace(
+                ok=dns_ok,
+                advice="DNS درست است." if dns_ok else "رکورد A هم‌خوان نیست.",
+            ),
+        )
+
+        def fake_probe(url, attempts, delay):
+            # پروب محلی (127.0.0.1) و بیرونی (https://دامنه) مستقل کنترل می‌شوند
+            if url.startswith("http://127.0.0.1"):
+                return (local_ok, "" if local_ok else "local timeout")
+            return (https_ok, "" if https_ok else "timeout")
+
+        monkeypatch.setattr(flowmod, "_probe_http", fake_probe)
+        f = flowmod.InstallFlow(
+            config_file=str(conf), non_interactive=True, dry_run=dry_run, assume_yes=True
+        )
+        f._executed = executed
+        return f
+
+    return build
+
+
+# ═══════════ سناریو ۱۰: ادامهٔ نصب پس از اقدام دستی فایروال ═══════════
+
+
+def test_foreign_firewall_pending_continues_steps_14_to_17(flow_env, capsys):
+    """هستهٔ اصلاح: فایروال خارجی → گام ۱۳ pending؛ گام‌های ۱۴–۱۷ اجرا؛
+    وضعیت نهایی pending_verification (نه partial_failure)؛ کد ۴ (نه ۱)."""
+    build = flow_env
+    f = build(policy="ufw", derp=True, facts=_facts_restrictive(), https_ok=True)
+    rc = f.run()
+    out = capsys.readouterr().out
+
+    assert rc == C.EXIT_MISSING, f"کد {rc}؛ خروجی:\n{out}"
+    # گام‌های بعدی واقعاً اجرا شدند
+    for title in ("فعال‌سازی سرویس", "بررسی سلامت", "گزارش نصب", "گام‌های بعدی"):
+        assert title in out, f"گام «{title}» اجرا نشد"
+    # گام فایروال pending است — نه موفق، نه شکست
+    assert "گام 13/17 — تنظیم فایروال (اول SSH) — فایروال خارجی" in out
+    assert f.state.step_status("firewall") == "pending_action"
+    assert f.state.data["final_status"] == "pending_verification"
+    # هیچ فرمان تغییر فایروال اجرا نشد (فقط بازرسی که ماک است)
+    assert not any(c[:2] in (["ufw", "allow"], ["apt-get", "install"]) for c in f._executed)
+    # «اقدام پس از نصب» در جمع‌بندی اعلام شد
+    assert "نیازمند اقدام شما پس از نصب" in out
+
+
+def test_dry_run_full_simulation_with_pending_firewall(flow_env, capsys):
+    """dry-run با اقدام دستی: هر ۱۷ گام شبیه‌سازی می‌شوند؛ خطا نیست؛ کد ۰."""
+    build = flow_env
+    f = build(policy="ufw", derp=True, facts=_facts_restrictive(), https_ok=True,
+              dry_run=True)
+    rc = f.run()
+    out = capsys.readouterr().out
+    assert rc == C.EXIT_OK, f"خروجی:\n{out}"
+    assert "شبیه‌سازی کامل نصب تا انتها انجام شد" in out
+    assert "اقدام پس از نصب" in out  # جمع‌بندی، اقدام موردنیاز را اعلام می‌کند
+    # هر ۱۷ گام اجرا شدند (پسوند عنوان — pending هم اجراست)
+    import re
+    step_lines = re.findall(r"گام (\d+)/17", out)
+    assert len(set(step_lines)) == 17
+
+
+# ═══════════ سناریو ۱۱: هرگز full_success با پورت تأییدنشده ═══════════
+
+
+def test_no_full_success_with_unverified_derp_port(flow_env, capsys):
+    """3478/udp تأییدنشده (فایروال خارجی) → حتی با HTTPS سالم، حداکثر
+    pending_verification — نه full_success."""
+    build = flow_env
+    f = build(policy="ufw", derp=True, facts=_facts_restrictive(), https_ok=True)
+    f.run()
+    assert f.state.data["final_status"] == "pending_verification"
+
+
+def test_full_success_allowed_when_all_needed_ports_verified(flow_env, capsys):
+    """بدون DERP، پروب بیرونی HTTPS همهٔ پورت‌های لازم (SSH/80/443) را واقعاً
+    تأیید کرده → full_success مجاز است (تأیید واقعی، نه ادعا)."""
+    build = flow_env
+    f = build(policy="ufw", derp=False, facts=_facts_restrictive(), https_ok=True)
+    f.run()
+    assert f.state.data["final_status"] == "full_success"
+
+
+def test_ufw_managed_success_is_full_success(flow_env, capsys):
+    """رگرسیون مسیر سالم: مدیریت موفق با UFW + HTTPS تأییدشده → full_success."""
+    build = flow_env
+    f = build(policy="ufw", derp=True, facts=_facts_clean(), https_ok=True)
+    f.run()
+    out = capsys.readouterr().out
+    assert f.state.data["final_status"] == "full_success", out
+    assert f.state.step_status("firewall") == "ok"
+    # قواعد افزوده در state ثبت شدند (برای rollback/uninstall)
+    assert "22/tcp" in f.state.data.get("firewall_rules_added", [])
+
+
+def test_unmanaged_policy_not_full_success(flow_env, capsys):
+    """سیاست unmanaged: حتی با فایروال باز، ادعای full_success نمی‌آید مگر
+    پورت‌ها واقعاً از بیرون تأیید شده باشند (پروب HTTPS بدون DERP)."""
+    build = flow_env
+    f = build(policy="unmanaged", derp=True, facts=_facts_clean(), https_ok=True)
+    f.run()
+    # 3478 تأییدنشده است → pending_verification
+    assert f.state.data["final_status"] == "pending_verification"
+    # هیچ فرمان فایروالی اجرا نشد
+    assert not any(c[0] == "ufw" for c in f._executed)
+
+
+# ═══════════ سناریو ۱۲: DNS و فایروال مستقل ═══════════
+
+
+def test_dns_and_firewall_pending_reported_independently(flow_env, capsys):
+    """هر دو مشکل همزمان: هر دو علت مستقل و شفاف — یکی جایگزین دیگری نمی‌شود."""
+    build = flow_env
+    f = build(policy="ufw", derp=True, facts=_facts_restrictive(),
+              https_ok=False, dns_ok=False)
+    rc = f.run()
+    out = capsys.readouterr().out
+    assert rc == C.EXIT_MISSING
+    assert f.state.data["final_status"] == "pending_verification"
+    # علت DNS
+    assert "رکورد DNS دامنه" in out
+    # علت فایروال (مستقل از DNS)
+    assert "فایروال" in out and "3478" in out
+
+
+def test_report_md_contains_firewall_section(flow_env, capsys, tmp_path):
+    """گزارش نصب (md) وضعیت کامل فایروال را دارد: نوع، سیاست، پورت‌ها،
+    اقدامات باقی‌مانده و نکتهٔ امنیتی سرویس≠پورت."""
+    build = flow_env
+    f = build(policy="ufw", derp=True, facts=_facts_restrictive(), https_ok=True)
+    f.run()
+    reports = list(Path(C.LOG_DIR).glob("install-report-*.md"))
+    assert reports, "گزارش نصب باید نوشته شود"
+    text = reports[0].read_text(encoding="utf-8")
+    assert "## فایروال" in text
+    assert "سیاست انتخابی: ufw" in text
+    assert "nftables/iptables" in text  # نوع فایروال شناسایی‌شده
+    assert "22/tcp: تأییدنشده — بررسی دستی لازم" in text
+    assert "اقدام‌های باقی‌مانده (مدیر سرور)" in text
+    assert "فعال‌بودن سرویس روی پورت به معنی بازبودن آن از اینترنت نیست" in text
+    # گام ۱۳ در گزارش «اقدام پس از نصب» است نه ok/شکست
+    assert "انجام شد؛ اقدام پس از نصب باقی مانده" in text

@@ -466,10 +466,14 @@ function ChangesSummary({
             value={<span dir="ltr" className="font-mono">{settings.magic_dns_base}</span>}
           />
           <SummaryRow
-            label="فایروال (UFW)"
+            label="فایروال"
             value={
-              settings.firewall === false ? (
-                'تغییری داده نمی‌شود (خاموش)'
+              settings.firewall_policy === 'unmanaged' ? (
+                'مدیریت کاملاً با مدیر سرور (ابزار تغییری نمی‌کند)'
+              ) : settings.firewall_policy === 'keep' ? (
+                'فایروال موجود حفظ می‌شود (فقط گزارش)'
+              ) : settings.firewall === false ? (
+                'مدیریت کاملاً با مدیر سرور (ابزار تغییری نمی‌کند)'
               ) : fwRules && fwRules.length > 0 ? (
                 <span dir="ltr" className="font-mono">{fwRules.join('  ·  ')}</span>
               ) : (

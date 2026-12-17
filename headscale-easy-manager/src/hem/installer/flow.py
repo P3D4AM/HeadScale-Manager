@@ -16,7 +16,7 @@ from hem import constants as C
 from hem.core import hemlog
 from hem.core.exec import is_root
 from hem.core.prompts import NonInteractiveError, PromptError, confirm, select
-from hem.core.runner import NeedsActionError, Step, StepRunner
+from hem.core.runner import NeedsActionError, PendingActionError, Step, StepRunner
 from hem.headscale import installer as hs_installer
 from hem.headscale.config import render, validate_config, write_config
 from hem.i18n import fmt
@@ -201,6 +201,12 @@ class InstallFlow:
         self.existing: dict = {}
         self.mode = "fresh"  # fresh | resume | repair | adopt
         self.preflight_report = None
+        # بسته‌هایی که گام‌های همین اجرا «نصب/برنامه‌ریزی نصب» کرده‌اند — در
+        # dry-run منبع حقیقت شبیه‌سازی است (which() هنوز None است؛ بدون این،
+        # گام فایروال نصب ufw را دوباره برنامه‌ریزی می‌کرد).
+        self.sim_installed: set[str] = set()
+        # نتیجهٔ بازرسی فایروال (فقط-خواندنی) برای نمایش صادقانه در گام plan.
+        self._fw_decision = None
 
     # ├── ورودی جریان ---------------------------------------------------------
 
@@ -254,12 +260,15 @@ class InstallFlow:
                 elif name in ("headscale", "packages"):
                     risk = "risky"
                 ok = runner.run(Step(STEP_TITLES[name], risk=risk), handlers[name])
+                step_status = runner.steps[-1].status if runner.steps else "failed"
                 if ok:
-                    self.state.mark(name, "ok")
+                    # «اقدام پس از نصب» هم ادامهٔ جریان است (نصب متوقف نمی‌شود)؛
+                    # اما در state هرگز «ok» ثبت نمی‌شود — نه شکست، نه موفقیت کاذب.
+                    self.state.mark(name, step_status if step_status == "pending_action" else "ok")
                     if not self.dry_run:
                         self._safe_save_state()
                     continue
-                self.state.mark(name, "failed" if runner.steps[-1].status == "failed" else "needs_action")
+                self.state.mark(name, "failed" if step_status == "failed" else "needs_action")
                 if not self.dry_run:
                     self._safe_save_state()
                 # مرز تأیید برنامه (plan): نبودِ رضایت صریح = لغو (کد ۵) نه خطای سیستمی.
@@ -272,7 +281,7 @@ class InstallFlow:
             return C.EXIT_NO_CONFIRM
 
         complete = runner.summary()
-        # ── وضعیت نهایی صادقانه (اصلاح ۴.۴) ────────────────────────────
+        # ── وضعیت نهایی صادقانه (اصلاح ۴.۴ + بازطراحی فایروال) ──────────
         # پیام «نصب کامل شد» فقط وقتی مجاز است که وضعیت واقعاً verified/full_success
         # باشد؛ در غیر این صورت سرِگروهِ وضعیت مربوط چاپ می‌شود.
         if self.dry_run:
@@ -281,6 +290,14 @@ class InstallFlow:
                     "✓ [dry-run] شبیه‌سازی کامل نصب تا انتها انجام شد — "
                     f"{fmt('dry_run_notice')}"
                 )
+                # اقدامات باقی‌مانده (مثلاً فایروال نیازمند بررسی دستی) صادقانه
+                # اعلام می‌شوند — این «شکست» نیست، ولی شبیه‌سازی هم پنهانش نمی‌کند.
+                fw_pending = self.state.data.get("firewall") or {}
+                if fw_pending.get("pending_action"):
+                    for reason in fw_pending.get("pending_reasons") or []:
+                        print(f"  ⏳ [dry-run] اقدام پس از نصب: {reason}")
+                    for instr in fw_pending.get("manual_instructions") or []:
+                        print(f"     {instr}")
                 return C.EXIT_OK
             print("✗ [dry-run] شبیه‌سازی ناتمام ماند — موارد بالا را رفع و دوباره اجرا کنید.")
             return C.EXIT_ERROR
@@ -298,10 +315,10 @@ class InstallFlow:
         }[final_state]
         print(headline)
         if final_state == "pending_verification":
-            # یادداشت صادقانه: تا آماده‌شدن DNS/گواهی، دسترسی بیرونی تأییدنشده است.
+            # یادداشت صادقانه: تا آماده‌شدن DNS/گواهی/فایروال، دسترسی بیرونی تأییدنشده است.
             print(f"  {fmt('final_pending_note')}")
-            # علت دقیق، بررسیِ شکست‌خورده و دستور رفع (اصلاح تسک ۲۶) —
-            # «تأییدنشده» بدون دلیل بیان نمی‌شود.
+            # علت دقیق هر بررسیِ شکست‌خورده، مستقل و شفاف (اصلاح تسک ۲۶ + بازطراحی
+            # فایروال): DNS و فایروال ممکن است «همزمان» نیازمند اقدام باشند.
             h = self.state.data.get("health") or {}
             if h.get("use_https") and not h.get("https_ok"):
                 https_url = h.get("https_url") or f"https://{self.answers.domain}/health"
@@ -311,6 +328,12 @@ class InstallFlow:
             if self.state.data.get("dns_ok") is not True:
                 print("  " + fmt("final_pending_reason_dns"))
                 print("  " + fmt("final_pending_fix_dns"))
+            fw = self.state.data.get("firewall") or {}
+            if fw.get("pending_action"):
+                for reason in fw.get("pending_reasons") or []:
+                    print("  " + fmt("fw_final_pending_reason", reason=reason))
+                for instr in fw.get("manual_instructions") or []:
+                    print(f"     {instr}")
         if final_state == "service_not_ready":
             print("  وضعیت سرویس: systemctl status headscale   |   عیب‌یابی: hsctl doctor")
         print("  وضعیت کامل: hsctl status   |   عیب‌یابی: hsctl doctor")
@@ -516,7 +539,7 @@ class InstallFlow:
         ans = self.answers
         lines = ["برنامه تغییرات:"]
         pkgs = ["sqlite3", "curl"]
-        if ans.firewall:
+        if ans.effective_firewall_policy == "ufw":
             pkgs.append("ufw" if not firewall.ufw_status() or firewall.ufw_status() == "not-installed" else "ufw (نصب است)")
         if ans.caddy_mode == "install" and not caddy.caddy_installed():
             pkgs.append("caddy (از مخزن رسمی)")
@@ -530,11 +553,26 @@ class InstallFlow:
             lines.append("  • افزودن بلوک سایت به Caddyfile (بین مارکرهای اختصاصی، idempotent)")
         else:
             lines.append("  • بدون پروکسی Caddy (حالت skip)")
-        if ans.firewall:
+        # فایروال — نمایش صادقانه بر اساس سیاست انتخابی و وضعیت واقعی سرور
+        # (بازرسی فقط-خواندنی؛ همین تصویر در گام ۱۳ دوباره گرفته می‌شود).
+        self._fw_decision = firewall.classify_firewall(firewall.inspect_firewall())
+        fw_policy = ans.effective_firewall_policy
+        if fw_policy == "unmanaged":
+            lines.append("  • فایروال: مدیریت کاملاً با شماست — ابزار هیچ تغییری نمی‌کند؛ نیازهای پورت در گزارش نصب اعلام می‌شود")
+        elif fw_policy == "keep":
+            lines.append("  • فایروال: فایروال موجود دست‌نخورده می‌ماند (سیاست keep) — پورت‌های لازم در گزارش اعلام می‌شوند")
+        else:
             rules = [f"{ans.ssh_port or firewall.detect_ssh_port() or 22}/tcp (اول SSH!)", "80/tcp", "443/tcp"]
             if ans.embedded_derp:
                 rules.append("3478/udp")
-            lines.append("  • فایروال UFW: allow " + "، ".join(rules) + " + فعال‌سازی")
+            if self._fw_decision.managed_by in ("firewalld", "native") and self._fw_decision.restrictive:
+                lines.append(
+                    "  • فایروال: فایروال خارجیِ محدودکننده "
+                    f"({self._fw_decision.managed_by}) مدیریت سیستم را در دست دارد — قواعدش حفظ می‌شود؛ "
+                    "پورت‌های " + "، ".join(rules) + " به‌عنوان اقدام دستی گزارش می‌شود (نصب متوقف نمی‌شود)"
+                )
+            else:
+                lines.append("  • فایروال UFW: allow " + "، ".join(rules) + " + فعال‌سازی در صورت نیاز")
         lines.append(f"  • فعال‌سازی سرویس systemd و ساخت کاربر اول: {ans.first_user}")
         if self.existing.get("headscale", {}).get("package"):
             lines.append("  ⚠ بسته headscale از قبل نصب است — همین نسخه/دوباره نصب می‌شود و داده‌ها می‌مانند.")
@@ -602,15 +640,19 @@ class InstallFlow:
         return "ادامه با نیاز-اقدام (DNS بعداً درست شود)."
 
     def _step_packages(self, step: Step) -> str:
-        """گام ۹: نصب بسته‌های پایه (sqlite3، curl، ufw در صورت نیاز، caddy طبق حالت)."""
+        """گام ۹: نصب بسته‌های پایه (sqlite3، curl، ufw فقط با سیاست ufw، caddy طبق حالت)."""
         ans = self.answers
         packages.apt_update(dry_run=self.dry_run)
         base = ["sqlite3", "curl"]
-        if ans.firewall and firewall.ufw_status() == "not-installed":
+        # فقط سیاست «مدیریت با UFW» بستهٔ ufw را لازم دارد؛ keep/unmanaged هرگز.
+        if ans.effective_firewall_policy == "ufw" and firewall.ufw_status() == "not-installed":
             base.append("ufw")
         packages.apt_install(base, dry_run=self.dry_run)
         for name in base:
             self.state.append_unique("installed_services", name)
+            # در dry-run هم ثبت می‌شود تا شبیه‌سازی بداند «در نصب واقعی این بسته
+            # موجود خواهد بود» (رفع برنامه‌ریزی تکراری در گام فایروال).
+            self.sim_installed.add(name)
 
         if ans.caddy_mode == "install":
             if caddy.caddy_installed():
@@ -709,19 +751,53 @@ class InstallFlow:
         return "پروکسی HTTPS فعال شد."
 
     def _step_firewall(self, step: Step) -> str:
-        """گام ۱۳: فایروال — اول SSH، بعد 80/443 (و 3478/udp)."""
-        if not self.answers.firewall:
-            return "فایروال خاموش ماند (انتخاب کاربر)."
-        ssh_port = self.answers.ssh_port or firewall.detect_ssh_port()
-        added, problem = firewall.firewall_setup(
-            ssh_port, self.answers.embedded_derp, dry_run=self.dry_run,
-            state=self.state.data,
+        """گام ۱۳: فایروال طبق سیاست — «اقدام پس از نصب» نصب را متوقف نمی‌کند.
+
+        سه سیاست (بازطراحی تسک Debian 12):
+          * uwf/keep/unmanaged — جزئیات در hem.system.firewall.configure_firewall.
+        تفاوت واقعی بین «شکست عملیات»، «انجام با نیاز به اقدام دستی» و «موفقیت
+        کامل» حفظ می‌شود: اقدام دستی = PendingActionError (نصب ادامه می‌یابد؛
+        وضعیت نهایی هرگز full_success اعلام نمی‌شود)؛ خطای واقعی همان
+        NeedsActionError می‌ماند.
+        """
+        ans = self.answers
+        policy = ans.effective_firewall_policy
+        ssh_port = ans.ssh_port or firewall.detect_ssh_port()
+        if policy == "unmanaged":
+            # سیاست C: هیچ تغییری — اما تشخیص/گزارش صادقانه انجام می‌شود
+            result = firewall.configure_firewall(
+                ssh_port, ans.embedded_derp, policy="unmanaged",
+                dry_run=self.dry_run, state=self.state.data,
+                simulate_installed=self.sim_installed,
+            )
+            detected = result.managed_by
+            msg = f"مدیریت فایروال با شماست (تشخیص: {detected}); نیازها در گزارش نصب"
+            if result.pending_action:
+                raise PendingActionError(msg)
+            return msg
+        if policy == "keep":
+            # سیاست B: حفظ فایروال موجود — بدون هیچ تغییری
+            result = firewall.configure_firewall(
+                ssh_port, ans.embedded_derp, policy="keep",
+                dry_run=self.dry_run, state=self.state.data,
+                simulate_installed=self.sim_installed,
+            )
+            if result.pending_action:
+                raise PendingActionError(
+                    "فایروال موجود حفظ شد؛ پورت‌های لازم نیازمند بررسی/اقدام دستی است "
+                    "(جزئیات در گزارش نصب)"
+                )
+            return "فایروال موجود حفظ شد؛ تحلیل: مسیر ورودی محدودکننده نیست."
+        # سیاست A: مدیریت با UFW (رفتار قبلی + ادامهٔ نصب در فایروال خارجی)
+        result = firewall.configure_firewall(
+            ssh_port, ans.embedded_derp, policy="ufw",
+            dry_run=self.dry_run, state=self.state.data,
+            simulate_installed=self.sim_installed,
         )
-        if problem:
-            raise NeedsActionError(problem)
-        for rule in added:
-            self.state.append_unique("firewall_rules_added", rule)
-        return "قواعد: " + "، ".join(added) if added else "قواعد از قبل کامل بود."
+        if result.outcome == "managed":
+            return "قواعد: " + "، ".join(result.rules_added) if result.rules_added else "قواعد از قبل کامل بود."
+        # preserved — فایروال خارجی/تحلیل‌نشده: نصب ادامه می‌یابد؛ اقدام دستی ثبت شد
+        raise PendingActionError(result.pending_reasons[0] if result.pending_reasons else "اقدام دستی فایروال")
 
     def _step_start(self, step: Step) -> str:
         """گام ۱۴: فعال‌سازی سرویس systemd."""
@@ -821,11 +897,14 @@ class InstallFlow:
         return "بررسی‌های سلامت ثبت شد (نتیجهٔ نهایی در جمع‌بندی)."
 
     def _final_install_state(self) -> str:
-        """محاسبهٔ وضعیت نهایی صادقانه از دادهٔ ثبت‌شدهٔ گام‌ها (اصلاح ۴.۴).
+        """محاسبهٔ وضعیت نهایی صادقانه از دادهٔ ثبت‌شدهٔ گام‌ها (اصلاح ۴.۴ + فایروال).
 
         قواعد:
-          * full_success فقط با: سرویس فعال + سلامت محلی ۲۰۰ + (در حالت HTTPS:
-            پاسخ ۲۰۰ از https://دامنه/health) + DNS درست.
+          * full_success فقط با: سرویس فعال + سلامت محلی ۲۰۰ + بازبودن مطمئن
+            پورت‌های لازم (مدیریت با ابزار یا تأیید بیرونی) + DNS درست.
+          * فایروال مدیریت‌نشده/تأییدنشده → هرگز full_success (حتی اگر سرویس بالا
+            باشد)؛ حداکثر pending_verification با ذکر علت مستقل (DNS و فایروال
+            ممکن است همزمان نیازمند اقدام باشند).
           * DNS ناهمخوان/ردشده → حداکثر pending_verification (بیرونی تأییدنشده).
           * سرویس غیرفعال یا سلامت محلی ناموفق → service_not_ready.
           * شکست هر گام → partial_failure (در run تشخیص داده می‌شود).
@@ -842,9 +921,21 @@ class InstallFlow:
             return "pending_verification"
         if not dns_ok:
             return "pending_verification"
-        if https_checked and https_ok:
+        # فایروال: پورت‌ها «باز مطمئن» هستند؟ (مدیریت با ابزار یا تحلیل با
+        # اطمینان بالا). اگر نه، پروب بیرونی HTTPS فقط 80/443 را تأیید می‌کند؛
+        # 3478/udp (DERP) همچنان تأییدنشده است — ادعای کامل نمی‌کنیم.
+        fw = self.state.data.get("firewall") or {}
+        ports_open = bool(fw.get("ports_open"))
+        derp_active = bool(self.answers and self.answers.embedded_derp and self.answers.use_https)
+        if ports_open:
+            return "full_success" if (https_checked and https_ok) else "verified"
+        if https_checked and https_ok and not derp_active:
+            # همهٔ پورت‌های لازم این پیکربندی (SSH/80/443) به‌صورت واقعی تأیید شدند
             return "full_success"
-        # حالت بدون HTTPS: همهٔ چک‌های الزامیِ این پیکربندی پاس شده است
+        if https_checked and https_ok and derp_active:
+            return "pending_verification"  # 3478/udp تأییدنشده — صادقانه
+        # حالت بدون HTTPS: همهٔ چک‌های الزامیِ این پیکربندی پاس شده است؛
+        # وضعیت فایروال (در صورت اقدام دستی) در گزارش نصب و جمع‌بندی ذکر می‌شود.
         return "verified"
 
     def _step_report(self, step: Step) -> str:
@@ -868,7 +959,63 @@ class InstallFlow:
         for s in STEP_ORDER:
             status = self.state.step_status(s)
             if status:
-                lines.append(f"- {STEP_TITLES[s]}: {status}")
+                status_fa = {
+                    "ok": "موفق",
+                    "pending_action": "انجام شد؛ اقدام پس از نصب باقی مانده",
+                    "needs_action": "نیازمند اقدام",
+                    "failed": "ناموفق",
+                }.get(status, status)
+                lines.append(f"- {STEP_TITLES[s]}: {status_fa}")
+        # وضعیت فایروال — نوع، سیاست، پورت‌ها و اقدامات باقی‌مانده (بازطراحی فایروال).
+        # صادقانه: فعال‌بودن سرویس روی پورت ≠ بازبودن پورت از اینترنت.
+        fw = self.state.data.get("firewall") or {}
+        if fw:
+            detected = fw.get("detected") or {}
+            lines.append("")
+            lines.append("## فایروال")
+            lines.append(f"- سیاست انتخابی: {fw.get('policy', '—')}")
+            manager_map = {
+                "ufw": "UFW", "firewalld": "firewalld", "native": "nftables/iptables",
+                "none": "فایروال محدودکننده‌ای شناسایی نشد", "unknown": "نامشخص",
+            }
+            lines.append(
+                "- فایروال شناسایی‌شده: "
+                f"{manager_map.get(detected.get('managed_by'), detected.get('managed_by', '—'))}"
+                + (
+                    " (backend iptables: {})".format(detected.get("iptables_backend"))
+                    if detected.get("iptables_backend") else ""
+                )
+            )
+            if detected.get("docker_chains"):
+                lines.append(
+                    f"- زنجیره‌های Docker دیده شد (دست‌نخورده): {', '.join(detected['docker_chains'])}"
+                )
+            if detected.get("tailscale_chains"):
+                lines.append(
+                    f"- زنجیره‌های Tailscale دیده شد (دست‌نخورده): {', '.join(detected['tailscale_chains'])}"
+                )
+            lines.append(f"- زمان بررسی: {fw.get('checked_at', '—')}")
+            lines.append("- پورت‌ها:")
+            for port, pstatus in (fw.get("ports") or {}).items():
+                pstatus_fa = {
+                    "allowed-by-hem": "مجاز (قاعدهٔ خود ابزار)",
+                    "open-by-analysis": "باز (بر اساس تحلیل قواعد ورودی)",
+                    "unknown": "تأییدنشده — بررسی دستی لازم",
+                    "unverified": "تأییدنشده (مدیریت فایروال با مدیر سرور)",
+                }.get(pstatus, pstatus)
+                lines.append(f"  - {port}: {pstatus_fa}")
+            actions = fw.get("actions") or []
+            if actions:
+                lines.append("- اقدام‌های انجام‌شدهٔ ابزار: " + "؛ ".join(actions))
+            if fw.get("pending_action"):
+                lines.append("- اقدام‌های باقی‌مانده (مدیر سرور):")
+                for reason in fw.get("pending_reasons") or []:
+                    lines.append(f"  - {reason}")
+                for instr in fw.get("manual_instructions") or []:
+                    lines.append(f"  - {instr}")
+            lines.append(
+                "- نکتهٔ امنیتی: فعال‌بودن سرویس روی پورت به معنی بازبودن آن از اینترنت نیست."
+            )
         # وضعیت نهایی + نتیجهٔ تک‌تک چک‌ها (اصلاح ۴.۴) — همان وضعیتی که
         # جمع‌بندی کنسول نیز اعلام می‌کند؛ هرگز «موفق» نوشته نمی‌شود مگر واقعاً باشد.
         if self.dry_run:

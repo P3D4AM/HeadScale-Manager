@@ -19,6 +19,13 @@ from hem.network import ips as net_ips
 from hem.system import firewall
 
 VALID_CADDY_MODES = ("install", "reuse", "skip")
+# سیاست‌های فایروال (بازطراحی تسک Debian 12):
+#   ufw       → مدیریت با UFW (نصب در صورت نیاز؛ اول SSH؛ idempotent؛ اگر فایروال
+#               خارجی محدودکننده مدیریت سیستم را در دست داشته باشد → حفظ + اقدام دستی)
+#   keep      → حفظ فایروال موجود: هیچ تغییری؛ تحلیل پورت‌ها در حد اطمینان
+#   unmanaged → مدیریت فایروال کاملاً با مدیر سرور: هیچ تغییری، هیچ ادعایی
+# مقدار خالی «» یعنی از کلید بولی قدیمی firewall مشتق می‌شود (سازگاری).
+VALID_FIREWALL_POLICIES = ("", "ufw", "keep", "unmanaged")
 
 
 @dataclass
@@ -33,6 +40,9 @@ class InstallAnswers:
     embedded_derp: bool = True
     caddy_mode: str = "install"  # install | reuse | skip
     firewall: bool = True
+    # سیاست فایروال — منبع حقیقت جدید؛ برای سازگاری با پاسخ‌های قدیمی از
+    # کلید بولی firewall مشتق می‌شود ("" = مشتق‌نشده).
+    firewall_policy: str = ""
     ssh_port: int | None = None
     cameras: list = field(default_factory=list)
     headscale_version: str = ""
@@ -41,6 +51,17 @@ class InstallAnswers:
     dry_run: bool = False
 
     # --- محاسبات کمکی -------------------------------------------------------
+
+    @property
+    def effective_firewall_policy(self) -> str:
+        """سیاست مؤثر فایروال — از firewall_policy صریح یا کلید بولی قدیمی.
+
+        firewall=true (پیش‌فرض) → «ufw»؛ firewall=false → «unmanaged».
+        مقدار firewall_policy نامعتبر هرگز از اینجا بیرون نمی‌رود (validate رد می‌کند).
+        """
+        if self.firewall_policy in ("ufw", "keep", "unmanaged"):
+            return self.firewall_policy
+        return "ufw" if self.firewall else "unmanaged"
 
     @property
     def use_https(self) -> bool:
@@ -67,6 +88,11 @@ class InstallAnswers:
             errors.append(fmt("magic_dns_conflict"))
         if self.caddy_mode not in VALID_CADDY_MODES:
             errors.append(fmt("invalid_caddy_mode", value=self.caddy_mode))
+        if self.firewall_policy not in VALID_FIREWALL_POLICIES:
+            errors.append(
+                "سیاست فایروال نامعتبر است: «"
+                f"{self.firewall_policy or '—'}» — مقادیر مجاز: ufw، keep، unmanaged"
+            )
         if self.caddy_mode == "skip" and self.embedded_derp:
             errors.append(fmt("derp_needs_https"))
         for ns in self.dns_nameservers or []:
@@ -113,6 +139,18 @@ def from_dict(data: dict) -> InstallAnswers:
     # کلید جایگزین: caddy (مطابق فایل نمونه) → caddy_mode
     if "caddy" in data and "caddy_mode" not in data:
         data["caddy_mode"] = data.pop("caddy")
+    # سیاست فایروال — کلید جدید سه‌حالته؛ سازگاری کامل با کلید بولی قدیمی:
+    #   firewall_policy صریح معتبر → همان ملاک است (و firewall هم هم‌راستا می‌شود)
+    #   firewall_policy غایب/خالی → از firewall بولی مشتق می‌شود (رفتار قبلی)
+    raw_policy = data.get("firewall_policy")
+    if isinstance(raw_policy, bool):  # دفاعی: true/false در فایل قدیمی
+        raw_policy = "ufw" if raw_policy else "unmanaged"
+    if isinstance(raw_policy, str) and raw_policy.strip().lower() in ("ufw", "keep", "unmanaged"):
+        policy = raw_policy.strip().lower()
+        data["firewall_policy"] = policy
+        data["firewall"] = policy != "unmanaged"
+    else:
+        data.setdefault("firewall_policy", "")
     known = {f for f in InstallAnswers.__dataclass_fields__}  # noqa: C416
     filtered = {k: v for k, v in data.items() if k in known}
     answers = InstallAnswers(**filtered)
@@ -269,12 +307,29 @@ def gather_interactive(preflight=None, state=None, answers: InstallAnswers | Non
             default=True,
         )
 
-    # ۷) فایروال
-    ans.firewall = prompts.confirm(
-        "۸) فایروال UFW با قواعد حداقلی تنظیم شود؟ (پورت SSH فعلی همیشه اول مجاز می‌شود)",
-        default=True,
+    # ۷) فایروال — سه سیاست روشن (بازطراحی تسک Debian 12)
+    policy = prompts.select(
+        "۸) مدیریت فایروال چگونه باشد؟",
+        [
+            (
+                "ufw",
+                "با UFW مدیریت شود — توصیه‌شده (نصب در صورت نیاز؛ پورت SSH فعلی "
+                "همیشه اول مجاز می‌شود؛ 80/443 و در صورت فعال‌بودن DERP، 3478/udp هم مجاز می‌شود؛ "
+                "اگر فایروال دیگری سیستم را مدیریت کند، دست نمی‌زنیم و اقدام دستی گزارش می‌شود)",
+            ),
+            (
+                "keep",
+                "فایروال موجود دست‌نخورده بماند (ابزار فقط گزارش می‌دهد؛ پورت‌ها را خودتان باز کنید)",
+            ),
+            (
+                "unmanaged",
+                "مدیریت فایروال کاملاً با من است (ابزار هیچ تغییری نمی‌کند و نصب متوقف نمی‌شود)",
+            ),
+        ],
     )
-    if ans.firewall:
+    ans.firewall_policy = policy
+    ans.firewall = policy != "unmanaged"
+    if policy == "ufw":
         detected = firewall.detect_ssh_port()
         if detected:
             ans.ssh_port = prompts.ask_port("۹) پورت SSH (شناسایی‌شده)", default=detected)

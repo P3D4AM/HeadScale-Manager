@@ -132,9 +132,32 @@ test("renderAnswersConf: the key format exactly matches the Canonical example fi
   expect(conf).toContain("caddy_mode: install");
   expect(conf).toContain("embedded_derp: true");
   expect(conf).toContain("firewall: true");
+  expect(conf).toContain("firewall_policy: ufw");
   expect(conf).toContain('ssh_port: ""');
   expect(conf).toContain("cameras: []");
   expect(conf).toContain("  - 1.1.1.1");
+});
+
+test("renderAnswersConf: firewall policy mapping (legacy boolean ↔ three states)", () => {
+  // legacy boolean false → unmanaged (+ boolean stays false for old answers.py)
+  const legacyOff = renderAnswersConf({ ...VALID_SETTINGS, firewall: false });
+  expect(legacyOff).toContain("firewall_policy: unmanaged");
+  expect(legacyOff).toContain("firewall: false");
+  // explicit keep → policy wins, boolean mirrors it
+  const keep = renderAnswersConf({ ...VALID_SETTINGS, firewall_policy: "keep" });
+  expect(keep).toContain("firewall_policy: keep");
+  expect(keep).toContain("firewall: true");
+  // explicit unmanaged
+  const unmanaged = renderAnswersConf({ ...VALID_SETTINGS, firewall_policy: "unmanaged" });
+  expect(unmanaged).toContain("firewall_policy: unmanaged");
+  expect(unmanaged).toContain("firewall: false");
+});
+
+test("validateSettings: firewall_policy accepts only the three explicit states", () => {
+  expect(validateSettings({ ...VALID_SETTINGS, firewall_policy: "keep" })).toEqual([]);
+  expect(
+    validateSettings({ ...VALID_SETTINGS, firewall_policy: "bogus" } as never),
+  ).toEqual([expect.stringContaining("سیاست فایروال نامعتبر است")]);
 });
 
 test("parseStepLine: real StepRunner output lines (start/ok/failed)", () => {

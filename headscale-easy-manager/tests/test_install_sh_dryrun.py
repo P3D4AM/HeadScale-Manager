@@ -47,6 +47,10 @@ _GUARDED_PATHS = (
     Path("/etc/hem/state.json"),
     Path("/etc/hem/install-answers.yaml"),
     Path("/etc/headscale/config.yaml"),
+    # پس از بازطراحی فایروال: در Dry-run هیچ snapshot واقعی نوشته نمی‌شود —
+    # حتی ایجاد پوشهٔ backups/firewall هم «تغییر سیستم» است.
+    Path("/var/backups/hem"),
+    Path("/var/backups/hem/firewall"),
 )
 
 
@@ -130,7 +134,11 @@ def test_dryrun_valid_config_runs_real_planning(tmp_path):
     assert "برنامه تغییرات:" in out, "بلوک برنامهٔ تغییرات (گام plan) چاپ نشد"
     assert "پاسخ‌ها از فایل خوانده شد" in out, "گام gather (parser واقعی) اجرا نشد"
     assert "بررسی پیش‌نیازها" in out, "گام preflight واقعاً اجرا نشد"
-    assert "17 گام موفق" in out, "جمع‌بندی ۱۷گامی کامل نشد"
+    # همهٔ ۱۷ گام شبیه‌سازی شدند (گام فایروال ممکن است بسته به ماشینِ تست،
+    # «اقدام پس از نصب» باشد — ادامهٔ جریان است، نه شکست)
+    assert "شبیه‌سازی کامل نصب تا انتها انجام شد" in out, "شبیه‌سازی کامل نشد"
+    import re as _re
+    assert len(set(_re.findall(r"گام (\d+)/17", out))) == 17, "هر ۱۷ گام اجرا نشد"
     assert "نشانگر [dry-run]" in out or "[dry-run]" in out, "نشانهٔ dry-run در خروجی نیست"
     # Task 29 — گیت OS روی میزبان واقعی: توزیعِ رسمی (مثل دبیان ۱۳ همین
     # محیط اجرای تست) باید «سازگار» اعلام شود، نه هشدار best-effort:

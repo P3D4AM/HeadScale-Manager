@@ -425,7 +425,10 @@ export interface InstallSettings {
   dns_nameservers?: string[];
   caddy_mode?: "install" | "reuse" | "skip";
   embedded_derp?: boolean;
+  /** @deprecated use firewall_policy — kept for old answers files (mapped in answers.py) */
   firewall?: boolean;
+  /** Three explicit firewall states (Debian 12 redesign): ufw | keep | unmanaged */
+  firewall_policy?: "ufw" | "keep" | "unmanaged";
   ssh_port?: number | string | null;
   cameras?: Array<Record<string, unknown>>;
   install_dir?: string;

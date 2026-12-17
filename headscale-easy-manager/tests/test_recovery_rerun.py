@@ -50,7 +50,9 @@ _GUARDED_PATHS = (
 # عنوانِ گام («گام N/17 — عنوان») قطعی است؛ متن نتیجهٔ بعضی گام‌ها به شبکه
 # وابسته است (مثلاً گام ۴/۷: IP عمومی و وضعیت DNS) و برای مقایسهٔ idempotency
 # فقط عناوين مقایسه می‌شوند تا تست از نوسان شبکه قرمز کاذب نگیرد.
-_STEP_RE = re.compile(r"^\[✓\] (گام \d+/17 — [^—]+)")
+# هر نتیجهٔ «اجراشده» شمرده می‌شود — ✓ یا ⏳ (اقدام پس از نصب؛ ادامهٔ جریان
+# است، نه شکست — پس از بازطراحی فایروال گام ۱۳ ممکن است همین باشد)
+_STEP_RE = re.compile(r"^\[(?:✓|⏳)\] (گام \d+/17 — [^—]+)")
 
 
 def _tmp_repo(tmp_path: Path) -> Path:
@@ -117,7 +119,8 @@ def test_rerun_after_error(tmp_path):
     r2 = _run_install_sh(repo, "--dry-run", "--config", good, "--non-interactive", "--yes")
     out2 = r2.stdout + r2.stderr
     assert r2.returncode == 0, f"پس از اصلاح باید موفق شود؛ خروجی:\n{out2}"
-    assert "17 گام موفق" in out2, "جمع‌بندی ۱۷گامی نیست"
+    # جمع‌بندی کامل: همهٔ گام‌ها موفق یا «اقدام پس از نصب» (بدون شکست)
+    assert "17 گام موفق" in out2 or "شبیه‌سازی کامل نصب تا انتها انجام شد" in out2
     assert "هیچ تغییری واقعاً اعمال نشد" in out2
     steps2 = _ok_steps(out2)
     assert len(steps2) == 17, "۱۷ گام موفق انتظار می‌رفت؛ {} گام پیدا شد".format(len(steps2))
@@ -129,5 +132,5 @@ def test_rerun_after_error(tmp_path):
     assert r3.returncode == 0
     steps3 = _ok_steps(out3)
     assert steps3 == steps2, "اجرای مجدد dry-run نباید خروجی گام‌ها را عوض کند"
-    assert "17 گام موفق" in out3
+    assert "17 گام موفق" in out3 or "شبیه‌سازی کامل نصب تا انتها انجام شد" in out3
     _assert_untouched(before)

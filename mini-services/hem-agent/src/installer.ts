@@ -125,12 +125,13 @@ export const PLAN_INPUTS: PlanInputField[] = [
     hint: "نیازمند HTTPS؛ با caddy_mode=skip باید خاموش باشد.",
   },
   {
-    key: "firewall",
-    label: "تنظیم فایروال UFW",
-    type: "boolean",
+    key: "firewall_policy",
+    label: "مدیریت فایروال",
+    type: "enum",
     required: false,
-    default: true,
-    hint: "پورت SSH فعلی همیشه اول مجاز می‌شود.",
+    default: "ufw",
+    enum: ["ufw", "keep", "unmanaged"],
+    hint: "ufw = مدیریت با UFW (توصیه‌شده؛ اول SSH، بعد 80/443 و در صورت فعال‌بودن DERP 3478/udp — اگر فایروال دیگری سیستم را مدیریت کند دست نمی‌زند و اقدام دستی گزارش می‌شود) | keep = حفظ فایروال موجود (فقط گزارش) | unmanaged = مدیریت کاملاً با مدیر سرور (هیچ تغییری نمی‌کند و نصب متوقف نمی‌شود)",
   },
   {
     key: "ssh_port",
@@ -216,7 +217,17 @@ export function validateSettings(settings: unknown): string[] {
 
   const email = typeof s.acme_email === "string" ? s.acme_email.trim() : "";
   if (email !== "" && !EMAIL_RE.test(email)) {
-    errors.push("ایمیل گواهی Let's Encrypt نامعتبر است.");
+    errors.push("ایمیل گواهی نامعتبر است.");
+  }
+
+  const fwRaw = (s as Record<string, unknown>).firewall_policy;
+  if (
+    fwRaw !== undefined && fwRaw !== null && fwRaw !== "" &&
+    fwRaw !== "ufw" && fwRaw !== "keep" && fwRaw !== "unmanaged"
+  ) {
+    errors.push(
+      `سیاست فایروال نامعتبر است: «${String(fwRaw)}» — مقادیر مجاز: ufw، keep، unmanaged`,
+    );
   }
 
   return errors;
@@ -254,11 +265,12 @@ export function installJobSummary(
   if (finalState === "pending_verification") {
     const stepsNote = failedTitle
       ? ` (آخرین گام مشکل‌دار: ${failedTitle})`
-      : " (همهٔ گام‌های نصب موفق بودند)";
+      : " (همهٔ گام‌های نصب اجرا شدند)";
     return (
-      `نصب انجام شد${stepsNote}؛ اما در پایان نصب، تأیید بیرونی DNS/گواهی TLS هنوز پاسخ نداد (کد خروج ۴).` +
-      " اگر نصب تازه است، صدور گواهی معمولاً چند دقیقه طول می‌کشد — چند دقیقه بعد سلامت را از داشبورد بررسی کنید" +
-      " یا روی سرور hsctl doctor را اجرا کنید."
+      `نصب انجام شد${stepsNote}؛ اما در پایان نصب، تأیید بیرونی کامل نشد (کد خروج ۴) — ` +
+      "می‌تواند DNS/گواهی TLS باشد یا پورت‌های فایروال (مثلاً 3478/udp) که تأیید نشده‌اند. " +
+      "اگر نصب تازه است، صدور گواهی معمولاً چند دقیقه طول می‌کشد — چند دقیقه بعد سلامت را از داشبورد بررسی کنید" +
+      " یا روی سرور hsctl doctor را اجرا کنید. وضعیت دقیق فایروال در گزارش نصب آمده است."
     );
   }
   if (finalState === "service_not_ready") {
@@ -296,7 +308,19 @@ export function renderAnswersConf(settings: InstallSettings): string {
   for (const n of ns) lines.push(`  - ${yamlScalar(String(n))}`);
   lines.push(`caddy_mode: ${yamlScalar(String(s.caddy_mode ?? "install"))}`);
   lines.push(`embedded_derp: ${s.embedded_derp === false || s.caddy_mode === "skip" ? "false" : "true"}`);
-  lines.push(`firewall: ${s.firewall === false ? "false" : "true"}`);
+  // firewall policy — three explicit states (Debian 12 firewall redesign).
+  // The legacy boolean (firewall) is still rendered for old installs; the
+  // Python side (answers.py from_dict) maps the boolean to the same policy
+  // values when firewall_policy is absent.
+  const fwRaw = s.firewall_policy;
+  const fwPolicy =
+    fwRaw === "ufw" || fwRaw === "keep" || fwRaw === "unmanaged"
+      ? fwRaw
+      : s.firewall === false
+        ? "unmanaged"
+        : "ufw";
+  lines.push(`firewall_policy: ${fwPolicy}`);
+  lines.push(`firewall: ${fwPolicy === "unmanaged" ? "false" : "true"}`);
   const portRaw = s.ssh_port;
   if (portRaw === undefined || portRaw === null || portRaw === "") {
     lines.push('ssh_port: ""');

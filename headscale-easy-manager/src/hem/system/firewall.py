@@ -1,19 +1,30 @@
-"""مدیریت فایروال UFW — همیشه با حفظ دسترسی SSH (قاعده SSH اول اضافه می‌شود).
+"""مدیریت فایروال — تشخیص صادقانه، سه سیاست روشن، و اجرای امن UFW.
 
-سیاست‌ها:
-  * اگر ufw نصب نیست → از apt نصب می‌شود.
-  * اگر فایروال دیگری (nftables/iptables) قواعد فعال دارد → فقط گزارش و «نیاز به اقدام»؛ دست نمی‌زنیم.
+بازطراحی (تسک فایروال Debian 12):
+  * «تشخیص» جدا از «اقدام» است: inspect_firewall() فقط با فرمان‌های
+    فقط-خواندنی (nft list ruleset / iptables -S / ufw status /
+    firewall-cmd --state) تصویر واقعی می‌سازد — وجودِ صرفِ chain دیگر
+    «فایروال فعال» نیست؛ policy زنجیره‌های دارای hook ورودی و قواعد
+    DROP/REJECT (شامل پرش‌های یک‌سطحی به زنجیره‌های دیگر) تحلیل می‌شود.
+  * روی Debian 12، iptables-nft همان ruleset را از دو API نشان می‌دهد؛
+    تحلیل روی نمای nft انجام می‌شود و دو فایروال مستقل تشخیص داده نمی‌شود.
+  * سه سیاست (firewall_policy در پاسخ‌های نصب):
+      - "ufw"       → مدیریت با UFW (نصب در صورت نیاز، اول SSH، بعد 80/443
+                       و 3478/udp در صورت فعال‌بودن DERP تعبیه‌شده؛ idempotent).
+      - "keep"      → حفظ فایروال موجود: هیچ تغییری نکن؛ پورت‌ها تا حد امکان
+                       تحلیل و در نبود اطمینان، «نیازمند بررسی دستی» گزارش شود.
+      - "unmanaged" → مدیریت فایروال کاملاً با مدیر سرور؛ ابزار هیچ تغییری
+                       نمی‌کند و ادعایی دربارهٔ بازبودن پورت‌ها نمی‌کند.
+  * وقتی فایروال خارجیِ محدودکننده مدیریت سیستم را در دست دارد (native
+    nftables / firewalld / iptables) هیچ دستی به قواعدش نمی‌زنیم؛ نتیجه به‌صورت
+    pending_action برمی‌گردد (نه شکست، نه موفقیت کاذب) تا نصب ادامه یابد و
+    گام‌های بعدی (سرویس systemd، سلامت، گزارش) اجرا شوند.
+  * در dry-run هیچ فایلی نوشته نمی‌شود — فقط اعلام می‌شود snapshot در نصب
+    واقعی کجا ذخیره خواهد شد.
 
-اصلاح ۴.۶:
-  * قبل از هر تغییری، تصویر وضعیت («ufw status verbose» + «ss -tulpn») هم در
-    state (کلید firewall_snapshot) و هم در فایل پشتیبان زمان‌دار ۰۶۰۰ ذخیره
-    می‌شود (BACKUP_DIR/firewall → LOG_DIR/firewall → /tmp).
-  * پورت‌های در حال شنیدن با فرایند مالک شمرده می‌شوند؛ سرویس بیرونیِ ناشناس
-    بدون رضایت صریح قطع نمی‌شود: تعاملی → انتخاب ادامه/لغو (پیش‌فرض لغو)،
-    غیرتعاملی → توقف کامل (NeedsActionError).
-  * نتیجهٔ «ufw --force enable» بررسی می‌شود؛ شکست → NeedsActionError (نه موفقیت).
-  * firewall_rollback فقط کارهای خود همین اجرا را برمی‌گرداند (قواعد افزودهٔ
-    خودمان + غیرفعال‌کردن ufw اگر خودمان فعالش کرده بودیم).
+اصلاح ۴.۶ (حفظ شد): قبل از هر تغییری snapshot؛ سرویس شنیده‌شدهٔ ناشناس بدون
+رضایت صریح قطع نمی‌شود؛ شکست فعال‌سازی → rollback قواعد خودمان؛
+firewall_rollback فقط کارهای خود همین اجرا را برمی‌گرداند.
 """
 
 from __future__ import annotations
@@ -22,14 +33,13 @@ import os
 import re
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from hem import constants as C
 from hem.core import hemlog
 from hem.core.exec import HemExecError, run, which
 from hem.core.prompts import NonInteractiveError, PromptError, is_non_interactive, select
-from hem.core.runner import NeedsActionError
 from hem.i18n import fmt
 from hem.system import packages
 
@@ -41,6 +51,12 @@ _SSHD_CONFIG_D = Path("/etc/ssh/sshd_config.d")
 # پورت‌های شناخته‌شدهٔ خودِ ابزار/سرور — این‌ها هشدار/رضایت نمی‌گیرند
 # (پورت SSH جداگانه از پارامتر بررسی می‌شود).
 _ALLOWED_PORTS = {80, 443, 3478, 8080, 9090, 50443}
+
+# سیاست‌های فایروال (گام gather/فایل پیکربندی)
+FIREWALL_POLICIES = ("ufw", "keep", "unmanaged")
+
+
+# ═══════════════════════════ تشخیص پورت SSH ═══════════════════════════
 
 
 def detect_ssh_port() -> int | None:
@@ -90,6 +106,9 @@ def detect_ssh_port() -> int | None:
     return 22
 
 
+# ═══════════════════════════ عوارض جانبی UFW ═══════════════════════════
+
+
 def ufw_status() -> str:
     """وضعیت ufw: 'active' | 'inactive' | 'not-installed'."""
     if which("ufw") is None:
@@ -112,7 +131,7 @@ def ufw_status_verbose() -> str:
 
 
 def ufw_allow(port: int, proto: str = "tcp", comment: str = "hem", dry_run: bool = False) -> bool:
-    """افزودن قاعده مجاز به ufw."""
+    """افزودن قاعده مجاز به ufw (idempotent — تکرارش قاعدهٔ تکراری نمی‌سازد)."""
     cmd = ["ufw", "allow", f"{port}/{proto}"]
     if comment:
         cmd += ["comment", comment]
@@ -153,7 +172,331 @@ def ufw_disable(dry_run: bool = False) -> bool:
         return False
 
 
-# --- تصویر وضعیت و شمارش سرویس‌های شنیده‌شده (اصلاح ۴.۶) ---------------------
+# ═══════════════════════════ بازرسی فایروال (فقط-خواندنی) ═══════════════════════════
+
+
+@dataclass
+class NftChain:
+    """یک زنجیرهٔ پارس‌شده از «nft list ruleset» (یا fallback iptables)."""
+
+    table: str          # «ip filter» و مانند آن
+    name: str
+    hook: str = ""      # input | forward | output | "" (زنجیرهٔ معمولی)
+    policy: str = ""    # accept | drop | ""
+    rules: list = field(default_factory=list)
+
+
+@dataclass
+class FirewallFacts:
+    """تصویر واقعی فایروال — فقط از فرمان‌های فقط-خواندنی.
+
+    همهٔ «فرمان‌های جهش‌دهنده» از این تحلیل خارج‌اند؛ این کلاس هیچ چیزی را
+    تغییر نمی‌دهد و در dry-run هم (بی‌عارضه) قابل اجراست.
+    """
+
+    ufw: str = "not-installed"          # active | inactive | not-installed
+    firewalld: str = "inactive"         # active | inactive | not-available
+    iptables_backend: str = ""          # "nf_tables" | "legacy" | ""
+    input_policy_v4: str = "unknown"    # accept | drop | unknown
+    input_policy_v6: str = "unknown"
+    input_drop_rules: int = 0           # DROP/REJECT در مسیر ورودی (شامل زنجیره‌های مقصد پرش)
+    input_jump_targets: list = field(default_factory=list)
+    docker_chains: list = field(default_factory=list)   # نام زنجیره‌های DOCKER*
+    tailscale_chains: list = field(default_factory=list)  # نام زنجیره‌های ts-*
+    nft_seen: bool = False              # آیا اصلاً ruleset غیرخالی دیده شد؟
+    inspect_errors: list = field(default_factory=list)   # خطاهای بازرسی (شفافیت)
+    checked_at: str = ""
+
+
+@dataclass
+class FirewallDecision:
+    """نتیجهٔ طبقه‌بندی — «چه کسی فایروال را مدیریت می‌کند» و «آیا محدودکننده است»."""
+
+    managed_by: str        # ufw | firewalld | native | none | unknown
+    restrictive: bool      # آیا مسیر ورودی واقعاً محدود است (policy drop یا قاعدهٔ DROP/REJECT)؟
+    confidence: str       # high = policy accept بدون DROP/REJECT | low = ساختار پیچیده/تحلیل‌نشده
+    reasons: list = field(default_factory=list)   # علل فارسی برای گزارش
+    facts: FirewallFacts = field(default_factory=lambda: FirewallFacts())
+
+
+def _parse_nft_ruleset(text: str) -> list[NftChain]:
+    """پارس «nft list ruleset» به زنجیره‌ها (hook/policy/قواعد).
+
+    فقط چیزهایی که برای تصمیم لازم است استخراج می‌شود؛ هیچ تفسیری از
+    قواعد اینجا انجام نمی‌شود.
+    """
+    chains: list[NftChain] = []
+    table = ""
+    chain: NftChain | None = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        tmatch = re.match(r"^table\s+(\S+)\s+(\S+)\s*\{", line)
+        if tmatch:
+            table = f"{tmatch.group(1)} {tmatch.group(2)}"
+            chain = None
+            continue
+        if chain is None:
+            cmatch = re.match(r"^chain\s+(\S+)\s*\{", line)
+            if cmatch:
+                chain = NftChain(table=table, name=cmatch.group(1))
+                chains.append(chain)
+            continue
+        if line == "}":
+            chain = None
+            continue
+        hmatch = re.match(r"^type\s+\S+\s+hook\s+(\S+)\s+priority", line)
+        if hmatch:
+            chain.hook = hmatch.group(1)
+            pmatch = re.search(r"policy\s+(accept|drop)", line)
+            if pmatch:
+                chain.policy = pmatch.group(1)
+            continue
+        chain.rules.append(line)
+    return chains
+
+
+def _nft_rule_has_verdict_drop(rule: str) -> bool:
+    """آیا قاعده حاوی verdict مسدودکننده (DROP/REJECT) است؟
+
+    «policy drop» خط جداگانه است و اینجا نمی‌آید. برای ردِ مطمئنِ حالت‌های
+    مثل «reject with icmpx admin-prohibited»، کلمهٔ مستقل drop/reject در کل
+    قاعده جست‌وجو می‌شود — محافظه‌کارانه: مثبت کاذب فقط به «بدون مدیریت/
+    نیاز به بررسی دستی» می‌رسد، نه به ادعای بازبودن پورت.
+    """
+    if rule.startswith("type "):
+        return False
+    return bool(re.search(r"\b(drop|reject)\b", rule))
+
+
+def _nft_rule_jump_target(rule: str) -> str | None:
+    """هدف پرش یک قاعده — هم قالب nft (jump/goto X) هم iptables (-j X)."""
+    m = re.search(r"\b(?:jump|goto)\s+(\S+)$", rule.strip())
+    if m:
+        return m.group(1)
+    m = re.search(r"(?:^|\s)-j\s+(\S+)$", rule.strip())
+    return m.group(1) if m else None
+
+
+def _parse_iptables_dump(text: str) -> list[NftChain]:
+    """پارس «iptables -S» به همان مدل زنجیره (fallback وقتی nft در دسترس نیست)."""
+    chains: list[NftChain] = []
+    by_name: dict[str, NftChain] = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("-P "):
+            _, name, policy = line.split()
+            chain = by_name.get(name) or NftChain(table="ip filter", name=name)
+            chain.policy = policy.lower()
+            chain.hook = "input" if name == "INPUT" else ""
+            by_name[name] = chain
+            if chain not in chains:
+                chains.append(chain)
+            continue
+        if line.startswith("-A "):
+            parts = line.split()
+            name = parts[1]
+            chain = by_name.get(name) or NftChain(table="ip filter", name=name)
+            by_name[name] = chain
+            if chain not in chains:
+                chains.append(chain)
+            rule = " ".join(parts[2:])
+            chain.rules.append(rule)
+            m = re.search(r"-j\s+(\S+)\s*$", rule)
+            if m and m.group(1).upper() in ("ACCEPT", "DROP", "REJECT"):
+                # نرمال‌سازی به همان قرارداد nft: قاعده با verdict ختم می‌شود
+                chain.rules[-1] = re.sub(r"-j\s+(ACCEPT|DROP|REJECT)\s*$", r"\1", rule).lower()
+    return chains
+
+
+def _follow_input_jumps(chains: list[NftChain]) -> tuple[int, list[str]]:
+    """پرش‌های زنجیره‌های ورودی را (حداکثر ۳ سطح، با مجموعهٔ بازدید) دنبال می‌کند.
+
+    اگر مسیر ورودی به زنجیره‌ای برسد که DROP/REJECT دارد، محافظه‌کارانه
+    «محدودکننده + اطمینان پایین» گزارش می‌شود — هرگز ادعای بازبودن پورت
+    با تفسیرِ ناقصِ قواعد پیچیده نمی‌کنیم.
+
+    توجه: زنجیره‌های هم‌نام در خانواده‌های مختلف (ip/ip6) ادغام می‌شوند —
+    برای شمارشِ محافظه‌کارانهٔ DROP/REJECT کافی است.
+
+    Returns:
+        (تعداد DROP/REJECT کل مسیر ورودی، اهداف پرش دیده‌شده)
+    """
+    by_name: dict[str, list[NftChain]] = {}
+    for c in chains:
+        by_name.setdefault(c.name, []).append(c)
+    targets_seen: list[str] = []
+
+    def walk(chain: NftChain, depth: int, visited: frozenset) -> int:
+        if chain.name in visited or depth > 3:
+            return 0
+        count = 0
+        for rule in chain.rules:
+            if _nft_rule_has_verdict_drop(rule):
+                count += 1
+            target = _nft_rule_jump_target(rule)
+            if target and target not in targets_seen:
+                targets_seen.append(target)
+            if target and target in by_name and target not in visited:
+                for sub in by_name[target]:
+                    count += walk(sub, depth + 1, visited | {chain.name})
+        return count
+
+    count = 0
+    for chain in chains:
+        if chain.hook != "input":
+            continue
+        if chain.policy == "drop":
+            count += 1  # policy drop خودش محدودکننده است
+        count += walk(chain, 0, frozenset())
+    return count, targets_seen
+
+
+def inspect_firewall() -> FirewallFacts:
+    """بازرسی کامل فایروال — فقط فرمان‌های فقط-خواندنی؛ در dry-run هم امن.
+
+    روی Debian 12 ترتیب مهم است:
+      * نمای nft (nft list ruleset) شامل قواعد iptables-nft هم هست — تحلیل
+        فقط روی همین یک نما انجام می‌شود تا «دو فایروال مستقل» تشخیص داده نشود.
+      * اگر nft در دسترس نبود، از iptables/ip6tables به‌عنوان fallback استفاده
+        می‌شود (backend از «iptables -V» گزارش می‌شود).
+    """
+    facts = FirewallFacts(checked_at=time.strftime("%Y-%m-%d %H:%M:%S"))
+
+    facts.ufw = ufw_status()
+
+    # firewalld — اگر فعال باشد، فایروال خارجی مدیریت‌کننده است
+    if which("firewall-cmd") is not None:
+        try:
+            res = run(["firewall-cmd", "--state"], check=False, timeout=15)
+            facts.firewalld = "active" if res.returncode == 0 and "running" in res.stdout else "inactive"
+        except HemExecError as exc:
+            facts.firewalld = "inactive"
+            facts.inspect_errors.append(f"firewall-cmd: {exc}")
+    else:
+        facts.firewalld = "not-available"
+
+    # backend iptables (فقط گزارش — برای تفکیک iptables-nft از legacy)
+    if which("iptables") is not None:
+        try:
+            res = run(["iptables", "-V"], check=False, timeout=15)
+            m = re.search(r"\((nf_tables|legacy)\)", res.stdout)
+            facts.iptables_backend = m.group(1) if m else ""
+        except HemExecError as exc:
+            facts.inspect_errors.append(f"iptables -V: {exc}")
+
+    chains: list[NftChain] = []
+    nft_ok = False
+    if which("nft") is not None:
+        try:
+            res = run(["nft", "list", "ruleset"], check=False, timeout=30)
+            if res.returncode == 0:
+                nft_ok = True
+                chains = _parse_nft_ruleset(res.stdout)
+            else:
+                facts.inspect_errors.append("nft list ruleset: کد خروج غیرصفر")
+        except HemExecError as exc:
+            facts.inspect_errors.append(f"nft: {exc}")
+
+    if not nft_ok and which("iptables") is not None:
+        # fallback: نمای iptables (خودش ممکن است همان nft باشد؛ اشکالی ندارد)
+        try:
+            res4 = run(["iptables", "-S"], check=False, timeout=15)
+            if res4.returncode == 0:
+                chains = _parse_iptables_dump(res4.stdout)
+        except HemExecError as exc:
+            facts.inspect_errors.append(f"iptables -S: {exc}")
+
+    # برچسب زنجیره‌های شناخته‌شدهٔ سرویس‌های دیگر (فقط برای گزارش — قواعدشان دست‌نخورده)
+    for chain in chains:
+        low = chain.name.lower()
+        if low.startswith("docker") or low.endswith("-docker"):
+            if chain.name not in facts.docker_chains:
+                facts.docker_chains.append(chain.name)
+        if low.startswith("ts-") or "tailscale" in low:
+            if chain.name not in facts.tailscale_chains:
+                facts.tailscale_chains.append(chain.name)
+
+    facts.nft_seen = bool([c for c in chains if c.rules or c.hook])
+    if chains:
+        drops, jumps = _follow_input_jumps(chains)
+        facts.input_drop_rules = drops
+        facts.input_jump_targets = jumps
+        input_chains = [c for c in chains if c.hook == "input"]
+        policies = {c.policy for c in input_chains if c.policy}
+        facts.input_policy_v4 = policies.pop() if len(policies) == 1 else ("unknown" if not policies else "mixed")
+    else:
+        facts.input_policy_v4 = "unknown"
+
+    # نمای IPv6 (ip6tables) — در fallback و به‌صورت جداگانه برای گزارش
+    if not nft_ok and which("ip6tables") is not None:
+        try:
+            res6 = run(["ip6tables", "-S", "INPUT"], check=False, timeout=15)
+            if res6.returncode == 0:
+                m = re.search(r"-P INPUT (ACCEPT|DROP)", res6.stdout)
+                if m:
+                    facts.input_policy_v6 = m.group(1).lower()
+        except HemExecError as exc:
+            facts.inspect_errors.append(f"ip6tables: {exc}")
+    elif nft_ok:
+        facts.input_policy_v6 = facts.input_policy_v4  # نمای nft هر دو خانواده را دارد
+
+    return facts
+
+
+def classify_firewall(facts: FirewallFacts) -> FirewallDecision:
+    """تصمیم: چه کسی فایروال را مدیریت می‌کند و آیا واقعاً محدودکننده است.
+
+    قواعد صادقانه:
+      * UFW فعال → مدیریت با UFW (مسیر خودمان؛ قواعد فقط «افزوده» می‌شوند).
+      * firewalld فعال → مدیر خارجی؛ حتی اگر قواعدش باز باشد، ساختار zone-based
+        را با اطمینان تحلیل نمی‌کنیم → محافظه‌کارانه «خارجی + نیازمند بررسی».
+      * nft/iptables محدودکننده (policy drop یا DROP/REJECT در مسیر ورودی) →
+        فایروال خارجیِ محدودکننده → حفظ و گزارش اقدام دستی.
+      * قواعد غیرورودی (Docker در FORWARD و...) محدودکننده نیستند — وجودشان
+        گزارش می‌شود ولی مانع مدیریت با UFW نمی‌شود.
+      * ساختار پیچیده (پرش به زنجیره‌های ناشناخته با DROP/REJECT) →
+        «خارجی + اطمینان پایین»؛ ادعای بازبودن پورت‌ها نمی‌کنیم.
+      * خطای بازرسی → unknown؛ بدون تحلیل قطعی، هیچ تغییری انجام نمی‌شود.
+    """
+    reasons: list[str] = []
+    if facts.ufw == "active":
+        return FirewallDecision("ufw", False, "high", ["UFW فعال است و مدیریت فایروال با خود UFW است."], facts)
+
+    if facts.firewalld == "active":
+        reasons.append("firewalld فعال است و فایروال را مدیریت می‌کند (zone-based).")
+        return FirewallDecision("firewalld", True, "low", reasons, facts)
+
+    if facts.inspect_errors and not facts.nft_seen and facts.input_policy_v4 == "unknown":
+        reasons.append("وضعیت فایروال قابل بازرسی قطعی نبود: " + "؛ ".join(facts.inspect_errors[:2]))
+        return FirewallDecision("unknown", False, "low", reasons, facts)
+
+    restrictive = (
+        facts.input_policy_v4 in ("drop", "mixed")
+        or facts.input_policy_v6 == "drop"
+        or facts.input_drop_rules > 0
+    )
+    if restrictive:
+        why = []
+        if facts.input_policy_v4 in ("drop", "mixed"):
+            why.append(f"policy زنجیرهٔ ورودی {facts.input_policy_v4} است")
+        if facts.input_policy_v6 == "drop":
+            why.append("policy ورودی IPv6 drop است")
+        if facts.input_drop_rules:
+            why.append(f"{facts.input_drop_rules} قاعدهٔ DROP/REJECT در مسیر ورودی")
+        reasons.append("فایروال nftables/iptables محدودکننده: " + "، ".join(why) + ".")
+        confidence = "low" if facts.input_jump_targets else "high"
+        return FirewallDecision("native", True, confidence, reasons, facts)
+
+    # محدودکننده نیست — اما آیا واقعاً فایروالی وجود دارد؟
+    reasons.append(
+        "هیچ قاعدهٔ محدودکنندهٔ ورودی یافت نشد "
+        "(policy ورودی: {})".format(facts.input_policy_v4 or "unknown")
+    )
+    return FirewallDecision("none", False, "high", reasons, facts)
+
+
+# ═══════════════════════════ snapshot (اصلاح ۴.۶) ═══════════════════════════
+
 
 @dataclass
 class Listener:
@@ -270,62 +613,265 @@ def _state_append(state: dict, key: str, value) -> None:
         lst.append(value)
 
 
-def firewall_setup(ssh_port: int | None, derper_enabled: bool, dry_run: bool = False,
-                   state: dict | None = None):
-    """راه‌اندازی فایروال — «اول» SSH، بعد 80/443 (و 3478/udp در صورت DERP).
+# ═══════════════════════════ نتیجهٔ گام فایروال ═══════════════════════════
 
-    اصلاح ۴.۶ — قبل از هر تغییری تصویر وضعیت ذخیره می‌شود؛ سرویس‌های شنیده‌شدهٔ
-    بیرونیِ ناشناس بدون رضایت صریح قطع نمی‌شوند (تعاملی: انتخاب ادامه/لغو با
-    پیش‌فرض لغو — غیرتعاملی: توقف کامل)؛ شکست فعال‌سازی → NeedsActionError.
+
+@dataclass
+class FirewallStepResult:
+    """خروجی configure_firewall — مبنای ثبت state و گزارش صادقانه."""
+
+    policy: str = "ufw"                  # ufw | keep | unmanaged
+    outcome: str = "unmanaged"           # managed | preserved | unmanaged
+    managed_by: str = "none"             # ufw | firewalld | native | none | unknown
+    restrictive: bool = False
+    ports_open: bool = False             # بازبودن پورت‌های لازم با اطمینان
+    rules_added: list = field(default_factory=list)
+    pending_action: bool = False         # نیاز به اقدام دستی (نه شکست)
+    pending_reasons: list = field(default_factory=list)
+    port_status: dict = field(default_factory=dict)      # "22/tcp" → وضعیت
+    manual_instructions: list = field(default_factory=list)
+    snapshot_file: str | None = None
+    facts: FirewallFacts = field(default_factory=lambda: FirewallFacts())
+
+    def needed_ports(self, ssh_port: int | None, derper_enabled: bool) -> list[str]:
+        """پورت‌های لازم این پیکربندی — «نصبِ سرویس» ≠ «دسترسی از اینترنت»."""
+        ports: list[str] = []
+        if ssh_port:
+            ports.append(f"{int(ssh_port)}/tcp")
+        ports += ["80/tcp", "443/tcp"]
+        if derper_enabled:
+            ports.append("3478/udp")
+        return ports
+
+
+def _manual_instructions(decision: FirewallDecision, ssh_port: int | None,
+                         derper_enabled: bool) -> list[str]:
+    """دستورالعمل متناسب با وضعیت قابل‌تشخیص سرور — بدون تولید دستور تغییرِ
+    ساختارهای نامشخص (سیاست B)."""
+    ports = []
+    if ssh_port:
+        ports.append(f"{int(ssh_port)}/tcp (SSH)")
+    ports += ["80/tcp", "443/tcp"]
+    if derper_enabled:
+        ports.append("3478/udp (DERP تعبیه‌شده)")
+    lines = [
+        fmt("fw_manual_ports_needed", ports="، ".join(ports)),
+    ]
+    if decision.managed_by == "firewalld":
+        lines.append(fmt("fw_manual_firewalld"))
+    elif decision.managed_by == "native":
+        if decision.facts.iptables_backend == "legacy":
+            lines.append(fmt("fw_manual_native_iptables"))
+        else:
+            lines.append(fmt("fw_manual_native_nft"))
+    elif decision.managed_by == "unknown":
+        lines.append(fmt("fw_manual_unknown"))
+    if decision.facts.docker_chains:
+        lines.append(fmt("fw_manual_docker_note", chains="، ".join(decision.facts.docker_chains)))
+    if decision.facts.tailscale_chains:
+        lines.append(fmt("fw_manual_tailscale_note", chains="، ".join(decision.facts.tailscale_chains)))
+    lines.append(fmt("fw_manual_verify_hint"))
+    return lines
+
+
+# ═══════════════════════════ پیکربندی اصلی (گام ۱۳) ═══════════════════════════
+
+
+def configure_firewall(
+    ssh_port: int | None,
+    derper_enabled: bool,
+    policy: str = "ufw",
+    dry_run: bool = False,
+    state: dict | None = None,
+    simulate_installed: set | None = None,
+) -> FirewallStepResult:
+    """اجرای گام فایروال طبق سیاست انتخابی — بدون متوقف‌کردن نصب.
+
+    سیاست‌ها:
+      * "ufw" — مدیریت با UFW. اگر فایروال خارجی محدودکننده‌ای (native
+        nftables/firewalld/iptables) مدیریت سیستم را در دست داشته باشد، به
+        «حفظ فایروال موجود» تغییر مسیر می‌دهیم (pending_action؛ بدون دست‌زدن).
+      * "keep" — فایروال موجود حفظ می‌شود؛ هیچ تغییری انجام نمی‌شود؛ پورت‌ها
+        تا حد امکان تحلیل و در نبود اطمینان «نیازمند بررسی دستی» گزارش می‌شوند.
+      * "unmanaged" — مدیریت فایروال کاملاً با مدیر سرور؛ فقط نیازها اعلام
+        می‌شود؛ هیچ ادعایی دربارهٔ بازبودن پورت‌ها نمی‌کنیم.
+
+    خروجیِ pending_action=True یعنی «نصب ادامه می‌یابد؛ این اقدام باقی مانده» —
+    این هرگز شکست گام نیست و گام‌های بعدی (سرویس/سلامت/گزارش) اجرا می‌شوند.
 
     Args:
-        ssh_port: پورت SSH (الزامی برای فعال‌سازی امن).
+        ssh_port: پورت SSH (برای قاعدهٔ اول UFW و گزارش نیازها).
         derper_enabled: افزودن 3478/udp برای embedded-DERP.
-        dry_run: فقط برنامه‌ریزی.
+        policy: یکی از FIREWALL_POLICIES.
+        dry_run: فقط برنامه‌ریزی — هیچ فایل/بسته/قاعده‌ای واقعاً تغییر نمی‌کند.
         state: دیکشنری state ابزار (ثبت firewall_snapshot و قواعد افزوده).
-
-    Returns:
-        (rules_added, problem) — اگر problem پر باشد، نیاز به اقدام کاربر است.
+        simulate_installed: بسته‌هایی که گام‌های قبلیِ همین اجرای شبیه‌سازی‌شده
+            «برنامه‌ریزی نصب» کرده‌اند (در dry-run، which() هنوز None است؛ بدون
+            این، گام فایروال نصب ufw را دوباره برنامه‌ریزی می‌کرد).
     """
-    # ۱) تصویر وضعیت قبل از هر تغییری (فرمان‌های خواندن خالص — حتی در dry-run واقعی)
-    ufw_text, ss_text = _snapshot_text()
-    snapshot = {
-        "captured_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "ufw_status_verbose": ufw_text,
-        "ss_tulpn": ss_text,
-    }
-    snapshot_path = _save_snapshot_file(ufw_text, ss_text)
-    if snapshot_path is not None:
-        snapshot["file"] = str(snapshot_path)
-        print("  " + fmt("firewall_snapshot_saved", path=snapshot_path))
-    else:
-        print(f"  ⚠ {fmt('firewall_snapshot_state_only')}")
-    if state is not None:
-        state["firewall_snapshot"] = snapshot
+    state = state if state is not None else {}
+    simulate_installed = simulate_installed or set()
+    policy = policy if policy in FIREWALL_POLICIES else "ufw"
 
-    # ۲) اگر ufw نصب نیست، نصب می‌کنیم (فعال‌سازی نمی‌کند — قواعد تغییر نمی‌کنند)
-    if which("ufw") is None:
-        print("ufw نصب نیست؛ در حال نصب از apt …")
-        packages.apt_install(["ufw"], dry_run=dry_run)
-        if not dry_run and which("ufw") is None:
-            return [], fmt("ufw_install_failed")
+    # ۱) بازرسی (فقط-خواندنی — در dry-run هم امن و واقعی)
+    facts = inspect_firewall()
+    decision = classify_firewall(facts)
+    # اعلام شفافِ وضعیت تشخیص‌شده — همان تحلیلی که در state/گزارش ثبت می‌شود
+    for reason in decision.reasons:
+        print("  " + reason)
+    result = FirewallStepResult(
+        policy=policy, managed_by=decision.managed_by,
+        restrictive=decision.restrictive, facts=facts,
+    )
+    needed = result.needed_ports(ssh_port, derper_enabled)
 
-    status = ufw_status()
-    if status == "not-installed":
-        if dry_run:
-            status = "inactive"  # در اجرای واقعی، نصب و سپس فعال می‌شود
-        else:
-            return [], fmt("ufw_install_failed")
+    def _record(pending: bool, reasons: list, ports: dict, outcome: str,
+                instructions: list | None = None,
+                actions_list: list | None = None) -> FirewallStepResult:
+        result.pending_action = pending
+        result.pending_reasons = reasons
+        result.port_status = ports
+        result.outcome = outcome
+        result.manual_instructions = instructions or []
+        state["firewall"] = {
+            "policy": policy,
+            "detected": {
+                "managed_by": decision.managed_by,
+                "restrictive": decision.restrictive,
+                "confidence": decision.confidence,
+                "ufw": facts.ufw,
+                "firewalld": facts.firewalld,
+                "iptables_backend": facts.iptables_backend,
+                "input_policy_v4": facts.input_policy_v4,
+                "input_policy_v6": facts.input_policy_v6,
+                "input_drop_rules": facts.input_drop_rules,
+                "docker_chains": facts.docker_chains,
+                "tailscale_chains": facts.tailscale_chains,
+                "reasons": decision.reasons,
+                "checked_at": facts.checked_at,
+            },
+            "checked_at": facts.checked_at,
+            "actions": actions_list or [],
+            "ports_open": result.ports_open,
+            "ports": result.port_status,
+            "pending_action": result.pending_action,
+            "pending_reasons": result.pending_reasons,
+            "manual_instructions": result.manual_instructions,
+        }
+        return result
 
-    # فایروال دیگری فعال است → دست نمی‌زنیم
-    if status == "inactive" and other_firewall_rules_present():
-        return [], fmt("other_firewall_active")
+    # ─── سیاست C: مدیریت کامل با مدیر سرور — هیچ تغییری، هیچ ادعایی ───
+    if policy == "unmanaged":
+        reasons = [fmt("fw_unmanaged_note")]
+        ports = {p: "unverified" for p in needed}
+        if decision.restrictive or decision.managed_by in ("firewalld", "native"):
+            reasons.append(decision.reasons[0] if decision.reasons else "")
+        instructions = _manual_instructions(decision, ssh_port, derper_enabled)
+        result.ports_open = False
+        _record(True, [r for r in reasons if r], ports, "unmanaged", instructions)
+        return result
 
-    # بدون پورت SSH مطمئن، فعال‌سازی ufw خطر قفل‌شدن سرور دارد
+    # ─── سیاست B (صریح): حفظ فایروال موجود — تحلیل، بدون تغییر ───
+    if policy == "keep":
+        if decision.managed_by in ("firewalld", "native") or decision.restrictive:
+            ports = {p: "unknown" for p in needed}
+            reasons = [
+                fmt("fw_keep_foreign", manager=decision.managed_by),
+                *(decision.reasons or []),
+            ]
+            instructions = _manual_instructions(decision, ssh_port, derper_enabled)
+            result.ports_open = False
+            return _record(True, reasons, ports, "preserved", instructions)
+        if decision.managed_by == "unknown":
+            ports = {p: "unknown" for p in needed}
+            reasons = [fmt("fw_keep_unknown")]
+            instructions = _manual_instructions(decision, ssh_port, derper_enabled)
+            result.ports_open = False
+            return _record(True, reasons, ports, "preserved", instructions)
+        # فایروال محدودکننده‌ای وجود ندارد → پورت‌ها با تحلیل باز گزارش می‌شوند
+        ports = {p: "open-by-analysis" for p in needed}
+        result.ports_open = True
+        return _record(False, [], ports, "preserved")
+
+    # ─── سیاست A: مدیریت با UFW ───
+    # A-1) فایروال خارجی محدودکننده → حفظ + اقدام دستی (نصب ادامه می‌یابد)
+    if decision.managed_by in ("firewalld", "native") and decision.restrictive:
+        ports = {p: "unknown" for p in needed}
+        reasons = [fmt("fw_foreign_preserved", manager=decision.managed_by),
+                   *(decision.reasons or [])]
+        instructions = _manual_instructions(decision, ssh_port, derper_enabled)
+        result.ports_open = False
+        return _record(True, reasons, ports, "preserved", instructions)
+
+    # A-2) وضعیت قابل‌تشخیص نیست → بدون تحلیل قطعی دست نمی‌زنیم
+    if decision.managed_by == "unknown":
+        ports = {p: "unknown" for p in needed}
+        reasons = [fmt("fw_unknown_state")]
+        instructions = _manual_instructions(decision, ssh_port, derper_enabled)
+        result.ports_open = False
+        return _record(True, reasons, ports, "preserved", instructions)
+
+    # A-3) بدون پورت SSH مطمئن، فعال‌سازی ufw خطر قفل‌شدن سرور دارد
     if ssh_port is None or not (1 <= int(ssh_port) <= 65535):
-        return [], fmt("ssh_port_unknown")
+        ports = {p: "unknown" for p in needed}
+        reasons = [fmt("ssh_port_unknown")]
+        instructions = _manual_instructions(decision, ssh_port, derper_enabled)
+        result.ports_open = False
+        return _record(True, reasons, ports, "preserved", instructions)
 
-    # ۳) شمارش سرویس‌های شنیده‌شده و رضایت صریح (اصلاح ۴.۶)
+    # A-4) snapshot قبل از تغییر — در dry-run فقط مسیر آینده اعلام می‌شود
+    ufw_text, ss_text = _snapshot_text()
+    actions: list[str] = []
+    if dry_run:
+        future = Path(C.BACKUP_DIR) / "firewall" / (
+            "firewall-snapshot-" + time.strftime("%Y%m%d-%H%M%S") + ".txt"
+        )
+        snapshot = {
+            "captured_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "ufw_status_verbose": ufw_text,
+            "ss_tulpn": ss_text,
+            "planned_file": str(future),
+        }
+        print("  " + fmt("firewall_snapshot_planned", path=future))
+    else:
+        snapshot_path = _save_snapshot_file(ufw_text, ss_text)
+        snapshot = {
+            "captured_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "ufw_status_verbose": ufw_text,
+            "ss_tulpn": ss_text,
+        }
+        if snapshot_path is not None:
+            snapshot["file"] = str(snapshot_path)
+            result.snapshot_file = str(snapshot_path)
+            print("  " + fmt("firewall_snapshot_saved", path=snapshot_path))
+        else:
+            print(f"  ⚠ {fmt('firewall_snapshot_state_only')}")
+    state["firewall_snapshot"] = snapshot
+
+    # A-5) نصب ufw در صورت نیاز — با احترام به بسته‌های برنامه‌ریزی‌شدهٔ
+    #      گام‌های قبلی همین شبیه‌سازی (رفع برنامه‌ریزی تکراری در dry-run)
+    ufw_present = which("ufw") is not None or "ufw" in simulate_installed
+    status = facts.ufw
+    if not ufw_present:
+        if dry_run:
+            print("  [dry-run] " + fmt("fw_ufw_install_planned"))
+            actions.append(fmt("fw_action_install_ufw"))
+        else:
+            print("ufw نصب نیست؛ در حال نصب از apt …")
+            packages.apt_install(["ufw"], dry_run=dry_run)
+            actions.append(fmt("fw_action_install_ufw"))
+            if which("ufw") is None:
+                reasons = [fmt("ufw_install_failed")]
+                instructions = _manual_instructions(decision, ssh_port, derper_enabled)
+                result.ports_open = False
+                return _record(True, reasons, {p: "unknown" for p in needed},
+                               "preserved", instructions)
+    if status == "not-installed":
+        status = "inactive"  # در اجرای واقعی، همین حالا/گام بسته‌ها نصب شده است
+
+    # A-6) شمارش سرویس‌های شنیده‌شده و رضایت صریح (اصلاح ۴.۶) — فعال‌کردن
+    #      UFW نباید بی‌صدا سرویسی را از بیرون قطع کند. در حالت غیرتعاملی به‌جای
+    #      توقفِ کل نصب، فعال‌سازی انجام نمی‌شود و به اقدام دستی سپرده می‌شود.
     risky = risky_listeners(parse_ss_listeners(ss_text), ssh_port)
     for ln in risky:
         print(
@@ -336,16 +882,24 @@ def firewall_setup(ssh_port: int | None, derper_enabled: bool, dry_run: bool = F
                 bind=ln.bind or "*",
             )
         )
-    if risky and status == "inactive" and not dry_run:
-        # فعال‌کردن UFW این سرویس‌ها را از بیرون قطع می‌کند → رضایت صریح الزامی
+    enable_planned = status == "inactive"
+    if risky and enable_planned:
         listing = "\n".join(
             f"    • {ln.process or 'فرایند نامشخص'} — پورت {ln.port}/{ln.proto} "
             f"(اتصال {ln.bind or '*'})"
             for ln in risky
         )
-        if is_non_interactive():
-            # هرگز سرویسی را بی‌صدا قطع نمی‌کنیم — توقف کامل
-            raise NeedsActionError(fmt("firewall_consent_noninteractive") + "\n" + listing)
+        if is_non_interactive() or dry_run:
+            # فعال‌سازی انجام نمی‌شود؛ نصب ادامه می‌یابد (اقدام دستی)
+            reasons = [fmt("firewall_consent_deferred")]
+            instructions = [fmt("fw_manual_consent_note")] + _manual_instructions(
+                decision, ssh_port, derper_enabled
+            )
+            result.ports_open = False
+            # در dry-run قواعد را «برنامه‌ریزی‌شده» گزارش می‌کنیم؛ در اجرای واقعی
+            # اینجا دست نمی‌زنیم و برمی‌گردیم (قاعدهٔ بدون فعال‌سازی نیمه‌کاره نمی‌سازیم)
+            return _record(True, reasons, {p: "unknown" for p in needed},
+                           "preserved", instructions)
         print(fmt("firewall_consent_title"))
         print(listing)
         try:
@@ -359,10 +913,16 @@ def firewall_setup(ssh_port: int | None, derper_enabled: bool, dry_run: bool = F
         except (PromptError, NonInteractiveError):
             choice = "cancel"
         if choice != "continue":
-            return [], fmt("firewall_consent_cancelled")
+            reasons = [fmt("firewall_consent_cancelled")]
+            instructions = [fmt("fw_manual_consent_note")] + _manual_instructions(
+                decision, ssh_port, derper_enabled
+            )
+            result.ports_open = False
+            return _record(True, reasons, {p: "unknown" for p in needed},
+                           "preserved", instructions)
 
-    # ۴) قواعد — اولِ اول: SSH
-    rules: list[tuple[int, str]] = [
+    # A-7) قواعد — اولِ اول: SSH (idempotent؛ قواعد موجود پاک نمی‌شوند)
+    rules: list[tuple[int, str, str]] = [
         (int(ssh_port), "tcp", "SSH (hem)"),
         (80, "tcp", "HTTP caddy (hem)"),
         (443, "tcp", "HTTPS caddy (hem)"),
@@ -374,17 +934,46 @@ def firewall_setup(ssh_port: int | None, derper_enabled: bool, dry_run: bool = F
     for port, proto, comment in rules:
         if ufw_allow(port, proto, comment, dry_run=dry_run):
             added.append(f"{port}/{proto}")
-            if state is not None:
-                _state_append(state, "firewall_rules_added", f"{port}/{proto}")
+            actions.append(f"ufw allow {port}/{proto}")
+            _state_append(state, "firewall_rules_added", f"{port}/{proto}")
+    result.rules_added = added
 
-    # ۵) فعال‌سازی با بررسی نتیجه (اصلاح ۴.۶ — نتیجه دیگر نادیده گرفته نمی‌شود)
-    if status == "inactive":
+    # A-8) فعال‌سازی با بررسی نتیجه — شکستِ فعال‌سازی شکستِ «عملیات فایروال»
+    #      است نه شکستِ کل نصب: قواعد خودمان rollback می‌شوند و اقدام دستی
+    #      ثبت می‌شود؛ نصب ادامه می‌یابد (سرویس headscale به فایروال وابسته نیست).
+    if enable_planned:
         if not ufw_enable(dry_run=dry_run):
-            raise NeedsActionError(fmt("ufw_enable_failed"))
-        if state is not None:
-            state["firewall_enabled_by_hem"] = True
-            state["firewall_was_inactive_before"] = True
-    return added, None
+            rollback_rules(state, dry_run=dry_run)
+            reasons = [fmt("ufw_enable_failed")]
+            instructions = [fmt("fw_manual_enable_note")] + _manual_instructions(
+                decision, ssh_port, derper_enabled
+            )
+            result.ports_open = False
+            return _record(True, reasons, {p: "unknown" for p in needed},
+                           "preserved", instructions, actions_list=actions)
+        actions.append("ufw --force enable")
+        state["firewall_enabled_by_hem"] = True
+        state["firewall_was_inactive_before"] = True
+
+    # موفقیت: پورت‌ها «به‌واسطهٔ کار خود ابزار» باز شدند
+    result.ports_open = True
+    ports = {p: "allowed-by-hem" for p in needed}
+    result.outcome = "managed"
+    _record(False, [], ports, "managed", actions_list=actions)
+    state["firewall"]["snapshot_file"] = result.snapshot_file
+    return result
+
+
+def rollback_rules(state: dict | None, dry_run: bool = False) -> int:
+    """حذف قواعدی که خودمان در همین اجرا افزوده‌ایم (برای شکست فعال‌سازی)."""
+    state = state or {}
+    removed = 0
+    for rule in state.get("firewall_rules_added") or []:
+        if ufw_delete(rule, dry_run=dry_run):
+            removed += 1
+        else:
+            logger.warning("حذف قاعده %s ناموفق بود", rule)
+    return removed
 
 
 def firewall_rollback(state: dict | None, dry_run: bool = False) -> tuple[int, bool]:
@@ -411,20 +1000,21 @@ def firewall_rollback(state: dict | None, dry_run: bool = False) -> tuple[int, b
     return removed, disabled
 
 
+# سازگاری با تست‌ها/فراخوان‌های قدیمی: «قواعد فایروال دیگری هست؟» حالا یعنی
+# «مسیر ورودی واقعاً محدود است؟» (نه صرفِ وجود chain — ریشهٔ باگ Debian 12).
 def other_firewall_rules_present() -> bool:
-    """آیا فایروال دیگری (nftables/iptables) قواعد فعال دارد؟"""
-    if which("nft") is not None:
-        try:
-            res = run(["nft", "list", "ruleset"], check=False, timeout=30)
-            if res.returncode == 0 and "chain" in res.stdout:
-                return True
-        except HemExecError:
-            pass
-    if which("iptables") is not None:
-        try:
-            res = run(["iptables", "-S"], check=False, timeout=30)
-            if res.returncode == 0 and "-A" in res.stdout:
-                return True
-        except HemExecError:
-            pass
-    return False
+    """آیا فایروال خارجیِ محدودکننده‌ای در مسیر ورودی فعال است؟ (منسوخ اما صادقانه)"""
+    return classify_firewall(inspect_firewall()).restrictive
+
+
+def firewall_setup(ssh_port: int | None, derper_enabled: bool, dry_run: bool = False,
+                   state: dict | None = None):
+    """جریان قدیمی (سازگاری) — configure_firewall با سیاست پیش‌فرض ufw.
+
+    تفاوت مهم با قبل: «فایروال خارجی محدودکننده» دیگر NeedsActionError
+    نمی‌دهد؛ نتیجه به‌صورت pending_action برمی‌گردد تا نصب ادامه یابد.
+    """
+    result = configure_firewall(
+        ssh_port, derper_enabled, policy="ufw", dry_run=dry_run, state=state
+    )
+    return result.rules_added, None

@@ -20,7 +20,7 @@ domain: health.example.com
 magic_dns_base: ts.health.example.com
 headscale_version: "0.29.5"
 caddy_mode: reuse
-embedded_derp: true
+embedded_derp: {derp}
 firewall: false
 ssh_port: "22"
 first_user: admin
@@ -55,7 +55,7 @@ class _Resp:
 
 def _run_flow(tmp_path, monkeypatch, capsys, *, https=True, dns_ok=True,
               local_health=200, external_health=None, external_fail_times=0,
-              service_starts=True):
+              service_starts=True, derp=True):
     """اجرای جریان کامل نصب (غیر dry-run) با شبیه‌سازی کامل عوارض جانبی.
 
     Args:
@@ -78,7 +78,10 @@ def _run_flow(tmp_path, monkeypatch, capsys, *, https=True, dns_ok=True,
     from hem.system import packages, preflight, services
 
     conf = tmp_path / "conf.yaml"
-    conf.write_text(_CONF_HTTPS if https else _CONF_NOHTTPS, encoding="utf-8")
+    if https:
+        conf.write_text(_CONF_HTTPS.format(derp="true" if derp else "false"), encoding="utf-8")
+    else:
+        conf.write_text(_CONF_NOHTTPS, encoding="utf-8")
 
     # مسیرهای state/گزارش در محیط تست
     monkeypatch.setattr(C, "STATE_FILE", str(tmp_path / "state.json"))
@@ -187,7 +190,7 @@ def test_https_fail_dns_ok_is_pending_verification(tmp_path, monkeypatch, capsys
     assert rc == C.EXIT_MISSING, f"کد خروج باید ۴ باشد؛ got {rc}\n{out}"
     # پیام صادقانه — هرگز «نصب کامل شد»
     assert "نصب کامل شد" not in out
-    assert "DNS یا گواهی TLS هنوز آماده نیست" in out
+    assert "تأیید بیرونی (DNS/گواهی/پورت فایروال) هنوز کامل نیست" in out
     assert "تأییدنشده" in out, "یادداشت صادقانه دربارهٔ بیرونیِ تأییدنشده الزامی است"
     # نتیجهٔ چک‌ها در state ثبت شده است
     health = flow.state.data["health"]
@@ -206,7 +209,7 @@ def test_all_checks_pass_is_full_success(tmp_path, monkeypatch, capsys):
     flow, rc, out = _run_flow(
         tmp_path, monkeypatch, capsys,
         https=True, dns_ok=True, local_health=200, external_health=200,
-        service_starts=True,
+        service_starts=True, derp=False,
     )
     assert flow.state.data["final_status"] == "full_success", out
     assert rc == C.EXIT_OK
@@ -285,7 +288,7 @@ def test_https_late_cert_within_retry_window_is_full_success(tmp_path, monkeypat
         tmp_path, monkeypatch, capsys,
         https=True, dns_ok=True, local_health=200,
         external_health=200, external_fail_times=2,
-        service_starts=True,
+        service_starts=True, derp=False,
     )
     assert flow.state.data["final_status"] == "full_success", out
     assert rc == C.EXIT_OK, f"گواهیِ دیررس نباید نصب سالم را شکست بدهد؛ got {rc}\n{out}"
